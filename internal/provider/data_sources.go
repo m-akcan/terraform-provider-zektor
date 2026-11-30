@@ -1,0 +1,167 @@
+package provider
+
+import (
+	"context"
+	"sort"
+
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/m-akcan/terraform-provider-zektor/internal/client"
+)
+
+var (
+	_ datasource.DataSourceWithConfigure = (*plansDataSource)(nil)
+	_ datasource.DataSourceWithConfigure = (*regionsDataSource)(nil)
+)
+
+// ---- zektor_plans ----
+
+func NewPlansDataSource() datasource.DataSource { return &plansDataSource{} }
+
+type plansDataSource struct{ client *client.Client }
+
+type planModel struct {
+	Name            types.String  `tfsdk:"name"`
+	MonthlyPriceEur types.Float64 `tfsdk:"monthly_price_eur"`
+	MemoryMB        types.Int64   `tfsdk:"memory_mb"`
+	VCPU            types.Float64 `tfsdk:"vcpu"`
+	StorageGB       types.Int64   `tfsdk:"storage_gb"`
+	Versions        types.List    `tfsdk:"versions"`
+}
+
+type plansModel struct {
+	Plans []planModel `tfsdk:"plans"`
+}
+
+func (d *plansDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_plans"
+}
+
+func (d *plansDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "The plans a database can be created on or moved to, cheapest first.",
+		Attributes: map[string]schema.Attribute{
+			"plans": schema.ListNestedAttribute{
+				Computed: true,
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"name":              schema.StringAttribute{Computed: true, MarkdownDescription: "Plan name, for `zektor_database.plan`."},
+						"monthly_price_eur": schema.Float64Attribute{Computed: true, MarkdownDescription: "Net price per month, per copy."},
+						"memory_mb":         schema.Int64Attribute{Computed: true, MarkdownDescription: "Memory in MB."},
+						"vcpu":              schema.Float64Attribute{Computed: true, MarkdownDescription: "Virtual CPUs."},
+						"storage_gb":        schema.Int64Attribute{Computed: true, MarkdownDescription: "Storage included, in GB."},
+						"versions": schema.ListAttribute{
+							Computed: true, ElementType: types.StringType,
+							MarkdownDescription: "PostgreSQL versions the plan can run, such as `18.1`.",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func (d *plansDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.client = configureClient(req.ProviderData, &resp.Diagnostics)
+}
+
+func (d *plansDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
+	tiers, err := d.client.ListPlans(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Couldn't read the plans", err.Error())
+		return
+	}
+	sort.SliceStable(tiers, func(i, j int) bool { return tiers[i].MonthlyPriceEur < tiers[j].MonthlyPriceEur })
+
+	out := plansModel{Plans: []planModel{}}
+	for _, t := range tiers {
+		if t.ProductGroup != databaseGroup {
+			continue
+		}
+		versions := []string{}
+		for _, image := range t.DockerImages {
+			versions = append(versions, imageVersion(image.Version))
+		}
+		sort.Slice(versions, func(i, j int) bool { return versionLess(versions[i], versions[j]) })
+		list, diags := types.ListValueFrom(ctx, types.StringType, versions)
+		resp.Diagnostics.Append(diags...)
+
+		p := planModel{
+			Name:            types.StringValue(t.Name),
+			MonthlyPriceEur: types.Float64Value(t.MonthlyPriceEur),
+			MemoryMB:        types.Int64PointerValue(t.MemoryMb),
+			VCPU:            types.Float64PointerValue(t.VCPUAllocation),
+			StorageGB:       types.Int64Null(),
+			Versions:        list,
+		}
+		if t.StorageMb != nil {
+			p.StorageGB = types.Int64Value(wholeGB(*t.StorageMb))
+		}
+		out.Plans = append(out.Plans, p)
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, out)...)
+}
+
+// ---- zektor_regions ----
+
+func NewRegionsDataSource() datasource.DataSource { return &regionsDataSource{} }
+
+type regionsDataSource struct{ client *client.Client }
+
+type regionModel struct {
+	Name      types.String `tfsdk:"name"`
+	Country   types.String `tfsdk:"country"`
+	City      types.String `tfsdk:"city"`
+	Available types.Bool   `tfsdk:"available"`
+}
+
+type regionsModel struct {
+	Regions []regionModel `tfsdk:"regions"`
+}
+
+func (d *regionsDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_regions"
+}
+
+func (d *regionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "The regions a database can be created in.",
+		Attributes: map[string]schema.Attribute{
+			"regions": schema.ListNestedAttribute{
+				Computed: true,
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"name":      schema.StringAttribute{Computed: true, MarkdownDescription: "Region code, for `zektor_database.region`: `fsn1` or `hel1`."},
+						"country":   schema.StringAttribute{Computed: true, MarkdownDescription: "Country code, such as `DE`."},
+						"city":      schema.StringAttribute{Computed: true, MarkdownDescription: "City of the data centre."},
+						"available": schema.BoolAttribute{Computed: true, MarkdownDescription: "False while there is no capacity: creating a database there is refused."},
+					},
+				},
+			},
+		},
+	}
+}
+
+func (d *regionsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.client = configureClient(req.ProviderData, &resp.Diagnostics)
+}
+
+func (d *regionsDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
+	locations, err := d.client.ListLocations(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Couldn't read the regions", err.Error())
+		return
+	}
+	out := regionsModel{Regions: []regionModel{}}
+	for _, l := range locations {
+		out.Regions = append(out.Regions, regionModel{
+			Name:      types.StringValue(l.Name),
+			Country:   types.StringValue(l.Country),
+			City:      types.StringValue(l.City),
+			Available: types.BoolValue(l.RentingAvailable),
+		})
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, out)...)
+}

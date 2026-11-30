@@ -1,0 +1,372 @@
+package provider
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// fakeAPI is an in-memory stand-in for the parts of the Zektor API the provider
+// calls, answering in the same shapes. Background actions succeed at once.
+type fakeAPI struct {
+	t      *testing.T
+	server *httptest.Server
+	mu     sync.Mutex
+
+	tiers     []map[string]any
+	locations []map[string]any
+	instances map[int]*fakeInstance
+	roles     map[int]*fakeRole
+	rules     map[int]*fakeRule
+	nextID    int
+
+	// Background actions fail with this message when set.
+	failActions string
+
+	// What was asked of it, for assertions.
+	scales []map[string]any
+	grows  []int
+}
+
+type fakeInstance struct {
+	ID, TierID, ImageID, Location, Copies int
+	Name, Status                          string
+	StorageMb, AutoScaleLimitGb           int
+	AutoScale, Deleted                    bool
+}
+
+type fakeRole struct {
+	ID, InstanceID     int
+	Name, Username     string
+	IsDefault, Deleted bool
+	Attributes         []string
+}
+
+type fakeRule struct {
+	ID, InstanceID int
+	RoleID         *int
+	Cidr           string
+	Description    *string
+}
+
+const fakeToken = "zk_test_token"
+
+var fakeImages = map[int]string{
+	11: "ghcr.io/cloudnative-pg/postgresql:16.10-standard-trixie",
+	12: "ghcr.io/cloudnative-pg/postgresql:17.6-standard-trixie",
+	13: "ghcr.io/cloudnative-pg/postgresql:18.1-standard-trixie",
+}
+
+func newFakeAPI(t *testing.T) *fakeAPI {
+	images := []map[string]any{{"id": 11, "version": fakeImages[11]}, {"id": 12, "version": fakeImages[12]}, {"id": 13, "version": fakeImages[13]}}
+	f := &fakeAPI{
+		t:      t,
+		nextID: 100,
+		tiers: []map[string]any{
+			{"id": 1, "name": "AKPG-5", "monthlyPriceEur": 5, "product": "postgres", "productGroup": "database", "memoryMb": 512, "vCpuAllocation": 0.25, "storageMb": 5120, "dockerImages": images},
+			{"id": 2, "name": "AKPG-10", "monthlyPriceEur": 12, "product": "postgres", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": images},
+			{"id": 3, "name": "AKPG-80", "monthlyPriceEur": 85, "product": "postgres", "productGroup": "database", "memoryMb": 8192, "vCpuAllocation": 2, "storageMb": 10240, "dockerImages": images},
+			{"id": 9, "name": "AKVK-1", "monthlyPriceEur": 3, "product": "valkey", "productGroup": "cache", "memoryMb": 256, "dockerImages": []map[string]any{}},
+		},
+		locations: []map[string]any{
+			{"id": 1, "name": "fsn1", "city": "Falkenstein", "country": "DE", "rentingAvailable": true, "region": "Germany", "maxCopies": 3},
+			{"id": 3, "name": "hel1", "city": "Helsinki", "country": "FI", "rentingAvailable": true, "region": "Finland", "maxCopies": 1},
+		},
+		instances: map[int]*fakeInstance{},
+		roles:     map[int]*fakeRole{},
+		rules:     map[int]*fakeRule{},
+	}
+	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeAPI) id() int { f.nextID++; return f.nextID }
+
+func (f *fakeAPI) tier(id int) map[string]any {
+	for _, t := range f.tiers {
+		if t["id"] == id {
+			return t
+		}
+	}
+	return nil
+}
+
+func (f *fakeAPI) cityOf(location int) string {
+	for _, l := range f.locations {
+		if l["id"] == location {
+			return l["city"].(string)
+		}
+	}
+	return "Nuremberg"
+}
+
+func (f *fakeAPI) instanceJSON(i *fakeInstance) map[string]any {
+	return map[string]any{
+		"id": i.ID, "name": i.Name, "status": i.Status, "port": 20000 + i.ID, "location": f.cityOf(i.Location),
+		"copies": i.Copies, "isBranch": false, "clusterId": i.ID,
+		"pricingTier":      f.tier(i.TierID),
+		"dockerImage":      map[string]any{"id": i.ImageID, "version": fakeImages[i.ImageID]},
+		"dockerImageId":    i.ImageID,
+		"dbName":           "postgres",
+		"dbStorageLimitMb": i.StorageMb, "enableAutoScale": i.AutoScale, "autoScalingLimitGb": i.AutoScaleLimitGb,
+		"storageGrowable": true, "storageMaxGb": 1000,
+	}
+}
+
+func (f *fakeAPI) roleJSON(r *fakeRole) map[string]any {
+	return map[string]any{
+		"id": r.ID, "instanceId": r.InstanceID, "name": r.Name, "username": r.Username,
+		"isDefault": r.IsDefault, "isSuperuser": r.IsDefault, "isBootstrap": false, "attributes": r.Attributes,
+	}
+}
+
+func (f *fakeAPI) ruleJSON(r *fakeRule) map[string]any {
+	return map[string]any{"id": r.ID, "instanceId": r.InstanceID, "roleId": r.RoleID, "cidr": r.Cidr, "description": r.Description}
+}
+
+func write(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if body != nil {
+		_ = json.NewEncoder(w).Encode(body)
+	}
+}
+
+func text(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(msg))
+}
+
+func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if r.Header.Get("Authorization") != "Bearer "+fakeToken {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	var body map[string]any
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/") // api, instances, {id}, ...
+	route := r.Method + " " + r.URL.Path
+	num := func(i int) int { n, _ := strconv.Atoi(parts[i]); return n }
+
+	switch {
+	case route == "GET /api/instances/pricing-tiers":
+		write(w, 200, f.tiers)
+	case route == "GET /api/instances/available-locations":
+		write(w, 200, f.locations)
+	case strings.HasPrefix(route, "GET /api/actions/"):
+		if f.failActions != "" {
+			write(w, 200, map[string]any{"id": num(2), "status": 2, "command": 0, "errorMessage": f.failActions})
+			return
+		}
+		write(w, 200, map[string]any{"id": num(2), "status": 1, "command": 0, "progress": 100})
+	case route == "POST /api/instances":
+		f.create(w, body)
+	case len(parts) >= 3 && parts[1] == "instances":
+		inst, ok := f.instances[num(2)]
+		if !ok || inst.Deleted {
+			text(w, 404, "Instance not found")
+			return
+		}
+		f.instance(w, r, inst, parts[3:], body)
+	default:
+		f.t.Errorf("fake API: unexpected %s", route)
+		text(w, 404, "Not found")
+	}
+}
+
+func (f *fakeAPI) create(w http.ResponseWriter, body map[string]any) {
+	tier := f.tier(int(body["priceId"].(float64)))
+	if tier == nil {
+		text(w, 400, "Unknown plan")
+		return
+	}
+	image := 13 // the newest is the default
+	if v, ok := body["dockerImageId"].(float64); ok {
+		image = int(v)
+	}
+	copies := 1
+	if v, ok := body["copies"].(float64); ok {
+		copies = int(v)
+	}
+	inst := &fakeInstance{
+		ID: f.id(), Name: body["name"].(string), Status: "active", TierID: tier["id"].(int), ImageID: image,
+		Location: int(body["location"].(float64)), Copies: copies, StorageMb: tier["storageMb"].(int), AutoScaleLimitGb: 50,
+	}
+	f.instances[inst.ID] = inst
+	write(w, 201, map[string]any{"instanceId": inst.ID, "actionId": f.id()})
+}
+
+func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeInstance, rest []string, body map[string]any) {
+	sub := strings.Join(rest, "/")
+	switch {
+	case r.Method == "GET" && sub == "":
+		write(w, 200, f.instanceJSON(inst))
+	case r.Method == "PATCH" && sub == "":
+		inst.Name = body["name"].(string)
+		write(w, 200, f.instanceJSON(inst))
+	case r.Method == "DELETE" && sub == "":
+		inst.Deleted = true
+		w.WriteHeader(204)
+	case r.Method == "POST" && sub == "scale":
+		f.scales = append(f.scales, body)
+		inst.TierID = int(body["pricingTierId"].(float64))
+		if included := f.tier(inst.TierID)["storageMb"].(int); inst.StorageMb < included {
+			inst.StorageMb = included
+		}
+		write(w, 202, map[string]any{"id": f.id()})
+	case r.Method == "POST" && sub == "storage/grow":
+		size := int(body["sizeGb"].(float64))
+		if size*1024 <= inst.StorageMb {
+			text(w, 400, "Storage can only grow.")
+			return
+		}
+		f.grows = append(f.grows, size)
+		inst.StorageMb = size * 1024
+		write(w, 202, map[string]any{"id": f.id()})
+	case r.Method == "PATCH" && sub == "storage":
+		if v, ok := body["enableAutoScale"].(bool); ok {
+			inst.AutoScale = v
+		}
+		if v, ok := body["autoScalingLimitGb"].(float64); ok {
+			inst.AutoScaleLimitGb = int(v)
+		}
+		write(w, 200, f.instanceJSON(inst))
+	case r.Method == "GET" && sub == "connection":
+		write(w, 200, map[string]any{"type": "postgres", "host": "eu-edge.zektor.io", "port": 5432, "pooledPort": 6432, "roles": []any{}})
+	case r.Method == "GET" && sub == "roles":
+		list := []any{}
+		for _, role := range f.roles {
+			if role.InstanceID == inst.ID && !role.Deleted {
+				list = append(list, f.roleJSON(role))
+			}
+		}
+		write(w, 200, list)
+	case r.Method == "POST" && sub == "roles":
+		name := body["name"].(string)
+		for _, role := range f.roles {
+			if role.InstanceID == inst.ID && !role.Deleted && role.Name == name {
+				text(w, 409, fmt.Sprintf("A role named '%s' already exists.", name))
+				return
+			}
+		}
+		attributes := []string{}
+		for _, a := range body["attributes"].([]any) {
+			attributes = append(attributes, a.(string))
+		}
+		role := &fakeRole{ID: f.id(), InstanceID: inst.ID, Name: name, Username: fmt.Sprintf("%s.zk%d", name, inst.ID),
+			IsDefault: body["isDefault"].(bool), Attributes: attributes}
+		f.roles[role.ID] = role
+		password := fmt.Sprintf("pw-%d", role.ID)
+		write(w, 200, map[string]any{
+			"roleId": role.ID, "name": role.Name, "user": role.Username, "host": "eu-edge.zektor.io", "port": 5432,
+			"password":         password,
+			"connectionString": fmt.Sprintf("postgresql://%s:%s@eu-edge.zektor.io:5432/postgres", role.Username, password),
+			"isDefault":        role.IsDefault, "attributes": role.Attributes,
+		})
+	case r.Method == "DELETE" && len(rest) == 2 && rest[0] == "roles":
+		id, _ := strconv.Atoi(rest[1])
+		role, ok := f.roles[id]
+		if !ok || role.Deleted || role.InstanceID != inst.ID {
+			text(w, 404, "Role not found")
+			return
+		}
+		role.Deleted = true
+		w.WriteHeader(204)
+	case r.Method == "GET" && sub == "ip-rules":
+		list := []any{}
+		for _, rule := range f.rules {
+			if rule.InstanceID == inst.ID {
+				list = append(list, f.ruleJSON(rule))
+			}
+		}
+		write(w, 200, list)
+	case r.Method == "POST" && sub == "ip-rules":
+		cidr, ok := fakeNormalize(body["cidr"].(string))
+		if !ok {
+			text(w, 400, fmt.Sprintf("'%s' is not a valid IP address or CIDR range.", body["cidr"]))
+			return
+		}
+		rule := &fakeRule{ID: f.id(), InstanceID: inst.ID, Cidr: cidr}
+		if v, ok := body["roleId"].(float64); ok {
+			roleID := int(v)
+			rule.RoleID = &roleID
+		}
+		if v, ok := body["description"].(string); ok {
+			rule.Description = &v
+		}
+		f.rules[rule.ID] = rule
+		write(w, 201, map[string]any{"rule": f.ruleJSON(rule), "warning": "Your current address (198.51.100.1) is not covered by these rules."})
+	case r.Method == "DELETE" && len(rest) == 2 && rest[0] == "ip-rules":
+		id, _ := strconv.Atoi(rest[1])
+		if _, ok := f.rules[id]; !ok {
+			text(w, 404, "Rule not found")
+			return
+		}
+		delete(f.rules, id)
+		w.WriteHeader(204)
+	default:
+		f.t.Errorf("fake API: unexpected %s %s", r.Method, r.URL.Path)
+		text(w, 404, "Not found")
+	}
+}
+
+// fakeNormalize mirrors the backend's CidrRange.TryNormalize.
+func fakeNormalize(input string) (string, bool) {
+	value := strings.TrimSpace(input)
+	address, prefixPart, hasPrefix := strings.Cut(value, "/")
+	addr, err := netip.ParseAddr(address)
+	if err != nil {
+		return "", false
+	}
+	bits := addr.BitLen()
+	if hasPrefix {
+		if bits, err = strconv.Atoi(prefixPart); err != nil || bits < 0 || bits > addr.BitLen() {
+			return "", false
+		}
+	}
+	prefix, _ := addr.Prefix(bits)
+	return prefix.String(), true
+}
+
+// live counts what still exists, for the destroy check.
+func (f *fakeAPI) live() (instances, roles, rules int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, i := range f.instances {
+		if !i.Deleted {
+			instances++
+		}
+	}
+	for _, r := range f.roles {
+		if !r.Deleted && !f.instances[r.InstanceID].Deleted {
+			roles++
+		}
+	}
+	for _, r := range f.rules {
+		if !f.instances[r.InstanceID].Deleted {
+			rules++
+		}
+	}
+	return
+}
+
+func (f *fakeAPI) with(change func()) func() {
+	return func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		change()
+	}
+}

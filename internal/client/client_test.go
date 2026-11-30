@@ -1,0 +1,124 @@
+package client
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func server(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	s := httptest.NewServer(handler)
+	t.Cleanup(s.Close)
+	c := New(s.URL, "tok", "test")
+	c.PollInterval = time.Millisecond
+	return c
+}
+
+func TestErrorMessages(t *testing.T) {
+	cases := []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+		want        string
+	}{
+		{"plain text", 409, "text/plain", "Promote or delete the cluster branches first.", "Promote or delete the cluster branches first."},
+		{"json message", 400, "application/json", `{"message":"Storage can only grow."}`, "Storage can only grow."},
+		{"problem details", 400, "application/problem+json", `{"title":"One or more validation errors occurred.","errors":{"Name":["Role name must start with a letter."]}}`, "Role name must start with a letter."},
+		{"proxy page", 502, "text/html", "<html>Bad gateway</html>", "not responding right now (HTTP 502)"},
+		{"bad token", 401, "", "", "token was rejected"},
+		{"missing scope", 403, "", "", "Settings → Access tokens"},
+		{"bare not found", 404, "text/plain", "Not found", "If the token is pinned"},
+		{"empty", 500, "", "", "The request failed (HTTP 500)."},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cl := server(t, func(w http.ResponseWriter, _ *http.Request) {
+				if c.contentType != "" {
+					w.Header().Set("Content-Type", c.contentType)
+				}
+				w.WriteHeader(c.status)
+				_, _ = w.Write([]byte(c.body))
+			})
+			_, err := cl.GetInstance(context.Background(), "1")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got %v, want it to contain %q", err, c.want)
+			}
+			if IsNotFound(err) != (c.status == 404) {
+				t.Fatalf("IsNotFound = %v for %d", IsNotFound(err), c.status)
+			}
+		})
+	}
+}
+
+func TestRetriesShortRateLimit(t *testing.T) {
+	var calls atomic.Int32
+	cl := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			t.Errorf("no bearer token")
+		}
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(429)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":5,"name":"x"}`))
+	})
+	inst, err := cl.GetInstance(context.Background(), "5")
+	if err != nil || inst.ID != 5 || calls.Load() != 2 {
+		t.Fatalf("got %v, %v after %d calls", inst, err, calls.Load())
+	}
+}
+
+func TestLongRateLimitIsAnError(t *testing.T) {
+	cl := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "3000")
+		w.WriteHeader(429)
+	})
+	_, err := cl.ScaleInstance(context.Background(), "5", 2, true)
+	if err == nil || !strings.Contains(err.Error(), "try again in 51 minute(s)") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestWaitForAction(t *testing.T) {
+	var polls atomic.Int32
+	cl := server(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/actions/1": // running twice, then done
+			if polls.Add(1) < 3 {
+				_, _ = w.Write([]byte(`{"id":1,"status":0}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":1,"status":1}`))
+		case "/api/actions/2":
+			_, _ = w.Write([]byte(`{"id":2,"status":2,"errorMessage":"No server has room in fsn1."}`))
+		case "/api/actions/3":
+			_, _ = w.Write([]byte(`{"id":3,"status":"Failure","errorMessage":""}`))
+		}
+	})
+	ctx := context.Background()
+	if err := cl.WaitForAction(ctx, 1, "Creating"); err != nil || polls.Load() != 3 {
+		t.Fatalf("got %v after %d polls", err, polls.Load())
+	}
+	if err := cl.WaitForAction(ctx, 2, "Creating"); err == nil || err.Error() != "Creating failed: No server has room in fsn1." {
+		t.Fatalf("got %v", err)
+	}
+	if err := cl.WaitForAction(ctx, 3, "Growing"); err == nil || !strings.Contains(err.Error(), "gave no reason") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestWaitStopsWithContext(t *testing.T) {
+	cl := server(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"id":1,"status":0}`)) })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := cl.WaitForAction(ctx, 1, "Scaling"); err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Fatalf("got %v", err)
+	}
+}

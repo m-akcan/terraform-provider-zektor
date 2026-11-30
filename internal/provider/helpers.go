@@ -1,0 +1,184 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+
+	"github.com/m-akcan/terraform-provider-zektor/internal/client"
+)
+
+// The plan group the provider manages.
+const databaseGroup = "database"
+
+var leadingVersion = regexp.MustCompile(`^\d+(?:\.\d+)*`)
+
+// imageVersion is the engine version in a docker reference:
+// ghcr.io/cloudnative-pg/postgresql:17.6-standard-trixie → 17.6. The tag is what
+// follows the last colon only when that colon comes after the last slash.
+func imageVersion(image string) string {
+	lastColon, lastSlash := strings.LastIndex(image, ":"), strings.LastIndex(image, "/")
+	if lastColon <= lastSlash {
+		return image
+	}
+	tag := image[lastColon+1:]
+	if v := leadingVersion.FindString(tag); v != "" {
+		return v
+	}
+	return tag
+}
+
+// majorVersion is 17 for 17.6.
+func majorVersion(version string) string {
+	major, _, _ := strings.Cut(version, ".")
+	return major
+}
+
+// findPlan is the database plan with this name, ignoring case.
+func findPlan(tiers []client.PricingTier, name string) (*client.PricingTier, error) {
+	var names []string
+	for i := range tiers {
+		if tiers[i].ProductGroup != databaseGroup {
+			continue
+		}
+		if strings.EqualFold(tiers[i].Name, name) {
+			return &tiers[i], nil
+		}
+		names = append(names, tiers[i].Name)
+	}
+	return nil, fmt.Errorf("there is no database plan %q. Plans: %s", name, strings.Join(names, ", "))
+}
+
+// findImage is the newest engine image of the plan with this version: a major
+// version ("17") or a full one ("17.6").
+func findImage(tier *client.PricingTier, version string) (*client.DockerImage, error) {
+	var match *client.DockerImage
+	var matchVersion string
+	var offered []string
+	for i := range tier.DockerImages {
+		v := imageVersion(tier.DockerImages[i].Version)
+		offered = append(offered, v)
+		if v != version && majorVersion(v) != version {
+			continue
+		}
+		if match == nil || versionLess(matchVersion, v) {
+			match, matchVersion = &tier.DockerImages[i], v
+		}
+	}
+	if match == nil {
+		sort.Strings(offered)
+		return nil, fmt.Errorf("plan %s can't run PostgreSQL %s. It offers: %s", tier.Name, version, strings.Join(offered, ", "))
+	}
+	return match, nil
+}
+
+func versionLess(a, b string) bool {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		x, _ := strconv.Atoi(as[i])
+		y, _ := strconv.Atoi(bs[i])
+		if x != y {
+			return x < y
+		}
+	}
+	return len(as) < len(bs)
+}
+
+// Regions by the city the API reports an instance's location as. Nuremberg is no
+// longer sold but older databases may still report it.
+var regionByCity = map[string]string{
+	"falkenstein": "fsn1",
+	"nuremberg":   "nbg1",
+	"helsinki":    "hel1",
+}
+
+// regionOf is the region code (fsn1) for the location an instance reports (Falkenstein).
+func regionOf(location string, locations []client.Location) string {
+	for _, l := range locations {
+		if strings.EqualFold(l.City, location) || strings.EqualFold(l.Name, location) {
+			return l.Name
+		}
+	}
+	if code, ok := regionByCity[strings.ToLower(location)]; ok {
+		return code
+	}
+	return strings.ToLower(location)
+}
+
+// findLocation is the orderable location with this code (fsn1).
+func findLocation(locations []client.Location, code string) (*client.Location, error) {
+	var names []string
+	for i := range locations {
+		if strings.EqualFold(locations[i].Name, code) {
+			return &locations[i], nil
+		}
+		names = append(names, locations[i].Name)
+	}
+	return nil, fmt.Errorf("databases can't be created in %q. Regions: %s", code, strings.Join(names, ", "))
+}
+
+// wholeGB rounds megabytes up to whole gigabytes, as the dashboard shows them.
+func wholeGB(mb int64) int64 { return (mb + 1023) / 1024 }
+
+// normalizeCIDR is the form the API stores a rule in: 203.0.113.7 → 203.0.113.7/32,
+// 10.1.2.3/16 → 10.1.0.0/16.
+func normalizeCIDR(input string) (string, error) {
+	value := strings.TrimSpace(input)
+	if !strings.Contains(value, "/") {
+		addr, err := netip.ParseAddr(value)
+		if err != nil {
+			return "", fmt.Errorf("%q is not an IP address or CIDR range", input)
+		}
+		return netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()).String(), nil
+	}
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil {
+		return "", fmt.Errorf("%q is not an IP address or CIDR range", input)
+	}
+	return prefix.Masked().String(), nil
+}
+
+func configureClient(data any, diags *diag.Diagnostics) *client.Client {
+	if data == nil {
+		return nil
+	}
+	c, ok := data.(*client.Client)
+	if !ok {
+		diags.AddError("Unexpected provider data", fmt.Sprintf("Expected *client.Client, got %T.", data))
+		return nil
+	}
+	return c
+}
+
+// splitImportID parses "<database id>/<child id>".
+func splitImportID(id, what string) (string, string, error) {
+	parent, child, ok := strings.Cut(id, "/")
+	if !ok || parent == "" || child == "" {
+		return "", "", fmt.Errorf("import %s as <database id>/<%s id>, for example 42/7", what, what)
+	}
+	for _, part := range []string{parent, child} {
+		if _, err := strconv.ParseInt(part, 10, 64); err != nil {
+			return "", "", fmt.Errorf("import %s as <database id>/<%s id>, both numbers, for example 42/7", what, what)
+		}
+	}
+	return parent, child, nil
+}
+
+// importChild sets database_id and id from an import ID like 42/7.
+func importChild(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse, what string) {
+	parent, child, err := splitImportID(req.ID, what)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid import ID", err.Error())
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("database_id"), parent)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), child)...)
+}
