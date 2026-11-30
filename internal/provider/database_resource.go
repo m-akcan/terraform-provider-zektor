@@ -147,7 +147,6 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 			"status": schema.StringAttribute{
 				MarkdownDescription: "`active` once the database is ready.",
 				Computed:            true,
-				PlanModifiers:       keep,
 			},
 			"host": schema.StringAttribute{
 				MarkdownDescription: "Host to connect to.",
@@ -532,10 +531,8 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		return true, diags
 	}
 	if locations == nil {
-		if locations, err = r.client.ListLocations(ctx); err != nil {
-			diags.AddError("Couldn't read the regions", err.Error())
-			return true, diags
-		}
+		// Without the list (it asks the hosting provider), the known regions still map.
+		locations, _ = r.client.ListLocations(ctx)
 	}
 
 	m.Name = types.StringValue(inst.Name)

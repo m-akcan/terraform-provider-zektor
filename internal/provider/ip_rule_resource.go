@@ -154,6 +154,9 @@ func (r *ipRuleResource) Read(ctx context.Context, req resource.ReadRequest, res
 			resp.Diagnostics.AddError("Couldn't read the IP rules", err.Error())
 		case gone:
 			resp.State.RemoveResource(ctx)
+		case status == "active" || status == "maintenance":
+			resp.Diagnostics.AddWarning("IP rule "+state.Cidr.ValueString()+" not checked",
+				"IP rules of database "+state.DatabaseID.ValueString()+" can't be read right now. Try again later.")
 		default:
 			resp.Diagnostics.AddWarning("IP rule "+state.Cidr.ValueString()+" not checked",
 				"Database "+state.DatabaseID.ValueString()+" is "+status+", so its IP rules can't be read until it is active again.")
@@ -208,11 +211,20 @@ func (r *ipRuleResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	}
 	err := r.client.DeleteIPRule(ctx, state.DatabaseID.ValueString(), state.ID.ValueString())
 	if client.IsNotFound(err) {
-		// Gone already, unless it is the database that can't be reached: then the rule still applies.
-		if gone, status, checkErr := databaseGone(ctx, r.client, state.DatabaseID.ValueString()); checkErr == nil && !gone && status != "active" && status != "maintenance" {
-			resp.Diagnostics.AddError("Couldn't delete the IP rule for "+state.Cidr.ValueString(),
-				"Database "+state.DatabaseID.ValueString()+" is "+status+", and the rule still applies. Try again once it is active.")
+		// Gone already, unless the rules can't be reached at all: then the rule still applies.
+		if _, listErr := r.client.ListIPRules(ctx, state.DatabaseID.ValueString()); listErr == nil {
+			return
 		}
+		gone, status, checkErr := databaseGone(ctx, r.client, state.DatabaseID.ValueString())
+		if checkErr == nil && gone {
+			return
+		}
+		why := "its IP rules can't be reached right now"
+		if status != "" && status != "active" && status != "maintenance" {
+			why = "it is " + status
+		}
+		resp.Diagnostics.AddError("Couldn't delete the IP rule for "+state.Cidr.ValueString(),
+			"The rule on database "+state.DatabaseID.ValueString()+" still applies: "+why+". Try again later.")
 		return
 	}
 	if err != nil {

@@ -439,12 +439,14 @@ resource "zektor_database" "x" {
 		},
 		Steps: []resource.TestStep{
 			{Config: config, ExpectError: regexp.MustCompile(`(?s)Creating the database failed.*No server has room in fsn1`)},
+			// The natural fix, another region, replaces the failed database rather than being refused.
 			{
 				PreConfig: f.with(func() { f.failActions = "" }),
-				Config:    config,
+				Config:    strings.Replace(config, `"fsn1"`, `"hel1"`, 1),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction("zektor_database.x", plancheck.ResourceActionDestroyBeforeCreate),
 				}},
+				Check: resource.TestCheckResourceAttr("zektor_database.x", "region", "hel1"),
 			},
 		},
 	})
