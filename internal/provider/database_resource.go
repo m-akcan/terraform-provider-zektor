@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -25,10 +26,11 @@ import (
 )
 
 var (
-	_ resource.Resource                = (*databaseResource)(nil)
-	_ resource.ResourceWithConfigure   = (*databaseResource)(nil)
-	_ resource.ResourceWithImportState = (*databaseResource)(nil)
-	_ resource.ResourceWithModifyPlan  = (*databaseResource)(nil)
+	_ resource.Resource                   = (*databaseResource)(nil)
+	_ resource.ResourceWithConfigure      = (*databaseResource)(nil)
+	_ resource.ResourceWithImportState    = (*databaseResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*databaseResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*databaseResource)(nil)
 )
 
 // How long creating, scaling or growing may take before Terraform stops waiting.
@@ -80,9 +82,13 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				PlanModifiers:       keep,
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Name shown in the dashboard. Changing it renames the database.",
+				MarkdownDescription: "Name shown in the dashboard: letters, digits and hyphens, starting with a letter or digit, 3 to 64 characters. Changing it renames the database.",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.LengthBetween(1, 63)},
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(3, 64),
+					stringvalidator.RegexMatches(regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*$`),
+						"must contain only letters, digits and hyphens, and start with a letter or digit"),
+				},
 			},
 			"plan": schema.StringAttribute{
 				MarkdownDescription: "Plan name, such as `AKPG-10`; see the `zektor_plans` data source. Changing it moves the database to the new plan " +
@@ -92,10 +98,13 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 			"region": schema.StringAttribute{
 				MarkdownDescription: "Region code: `fsn1` (Germany) or `hel1` (Finland); see the `zektor_regions` data source. Can't be changed after creation.",
 				Required:            true,
+				Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(`^[a-z]+[0-9]+$`),
+					"must be a region code in lower case, such as fsn1")},
 			},
 			"version": schema.StringAttribute{
-				MarkdownDescription: "PostgreSQL major version, such as `18`. Defaults to the plan's default. Can't be changed by Terraform: " +
-					"upgrade in the dashboard under Settings → Version, then set the new version here.",
+				MarkdownDescription: "PostgreSQL major version, such as `18` (or a full one, such as `18.1`, to create it on that release). " +
+					"Defaults to the plan's default. The major version can't be changed by Terraform: upgrade in the dashboard under " +
+					"Settings → Version, then set the new version here.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: keep,
@@ -107,20 +116,20 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				Default:             booldefault.StaticBool(false),
 			},
 			"storage_gb": schema.Int64Attribute{
-				MarkdownDescription: "Least storage the database should have, in GB. Storage grows online and never shrinks, so lowering this " +
-					"below `storage_size_gb` is an error. Leave it out to keep what the plan includes. Automatic growth can take the " +
-					"database above it.",
+				MarkdownDescription: "Least storage the database should have, in GB: raising it above `storage_size_gb` grows the storage " +
+					"online. Storage never shrinks, so lowering it changes nothing. Leave it out to keep what the plan includes. " +
+					"Automatic growth can take the database above it.",
 				Optional:   true,
 				Validators: []validator.Int64{int64validator.Between(1, 1000)},
 			},
 			"auto_grow": schema.BoolAttribute{
-				MarkdownDescription: "Grow storage automatically when it is 80 % full.",
+				MarkdownDescription: "Grow storage automatically when it is 80 % full. Needs `auto_grow_limit_gb`.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"auto_grow_limit_gb": schema.Int64Attribute{
-				MarkdownDescription: "Largest size automatic growth may reach, in GB.",
+				MarkdownDescription: "Largest size automatic growth may reach, in GB. Must be above the database's size.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       keepInt,
@@ -169,6 +178,25 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 	}
 }
 
+// ValidateConfig: automatic growth needs a limit above the storage it starts from.
+func (r *databaseResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var c databaseModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &c)...)
+	if resp.Diagnostics.HasError() || c.AutoGrow.IsUnknown() || !c.AutoGrow.ValueBool() {
+		return
+	}
+	if c.AutoGrowLimitGB.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("auto_grow_limit_gb"), "Automatic growth needs a limit",
+			"Set auto_grow_limit_gb to the largest size, in GB, storage may grow to.")
+		return
+	}
+	if !c.AutoGrowLimitGB.IsUnknown() && !c.StorageGB.IsNull() && !c.StorageGB.IsUnknown() &&
+		c.AutoGrowLimitGB.ValueInt64() <= c.StorageGB.ValueInt64() {
+		resp.Diagnostics.AddAttributeError(path.Root("auto_grow_limit_gb"), "Limit below the storage",
+			fmt.Sprintf("auto_grow_limit_gb (%d) must be above storage_gb (%d).", c.AutoGrowLimitGB.ValueInt64(), c.StorageGB.ValueInt64()))
+	}
+}
+
 func (r *databaseResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	r.client = configureClient(req.ProviderData, &resp.Diagnostics)
 }
@@ -181,8 +209,8 @@ func (r *databaseResource) ImportState(ctx context.Context, req resource.ImportS
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
 
-// ModifyPlan stops changes that would need a new database, refuses to shrink
-// storage, and works out which computed values a change makes unknown.
+// ModifyPlan stops changes that would need a new database and works out which
+// computed values a change makes unknown.
 func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return // create or destroy
@@ -208,20 +236,13 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 			fmt.Sprintf("Set region = %q, or create a new database and move your data.", state.Region.ValueString()))
 	}
 	if !config.Version.IsNull() && !config.Version.IsUnknown() {
-		fixed("version", config.Version.ValueString(), state.Version.ValueString(),
+		// Only the major version counts: 17.6 and 17 are the same database.
+		fixed("version", majorVersion(config.Version.ValueString()), majorVersion(state.Version.ValueString()),
 			"Upgrade in the dashboard under Settings → Version (a backup is taken before and after), then set the version here to match.")
 	}
 	if !plan.HighAvailability.IsUnknown() && !state.HighAvailability.IsNull() {
 		fixed("high_availability", strconv.FormatBool(plan.HighAvailability.ValueBool()), strconv.FormatBool(state.HighAvailability.ValueBool()),
 			"Create a new database with the setting you want and move your data.")
-	}
-
-	// Storage never shrinks: lowering storage_gb below what the database has is a mistake.
-	if !plan.StorageGB.IsNull() && !plan.StorageGB.IsUnknown() && !plan.StorageGB.Equal(state.StorageGB) &&
-		!state.StorageSizeGB.IsNull() && plan.StorageGB.ValueInt64() < state.StorageSizeGB.ValueInt64() {
-		resp.Diagnostics.AddAttributeError(path.Root("storage_gb"), "Storage never shrinks",
-			fmt.Sprintf("Database %s has %d GB, and storage can only grow. Set storage_gb to %d or more, or leave it out.",
-				state.ID.ValueString(), state.StorageSizeGB.ValueInt64(), state.StorageSizeGB.ValueInt64()))
 	}
 
 	// The size changes with a grow or a plan change, and otherwise stays.
@@ -234,6 +255,9 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 }
 
 func (r *databaseResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var plan databaseModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
@@ -294,16 +318,38 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 		return
 	}
 
-	resp.Diagnostics.Append(r.applyStorage(ctx, id, plan, databaseModel{})...)
-	if resp.Diagnostics.HasError() {
-		return
+	// The database exists and works from here on. Anything that goes wrong now is a
+	// warning: as an error it would taint the database and the next apply would
+	// delete it. What wasn't done shows up as a difference, and the next apply retries.
+	planned := plan
+	storageDiags := r.applyStorage(ctx, id, plan, databaseModel{})
+	_, readDiags := r.read(ctx, &plan, locations)
+	if readDiags.HasError() {
+		plan = withoutUnknowns(planned)
 	}
-	_, diags := r.read(ctx, &plan, locations)
-	resp.Diagnostics.Append(diags...)
+	if storageDiags.HasError() {
+		// Recorded as asked for, so the apply is consistent; the next refresh shows what it is.
+		if !planned.AutoGrow.IsUnknown() {
+			plan.AutoGrow = planned.AutoGrow
+		}
+		if !planned.AutoGrowLimitGB.IsUnknown() {
+			plan.AutoGrowLimitGB = planned.AutoGrowLimitGB
+		}
+	}
+	for _, d := range append(storageDiags, readDiags...) {
+		if d.Severity() == diag.SeverityError {
+			resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+"\n\nDatabase "+id+" was created. Run terraform apply again to finish setting it up.")
+		} else {
+			resp.Diagnostics.Append(d)
+		}
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
 func (r *databaseResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var state databaseModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
@@ -322,6 +368,9 @@ func (r *databaseResource) Read(ctx context.Context, req resource.ReadRequest, r
 }
 
 func (r *databaseResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var plan, state databaseModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -332,6 +381,14 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 	defer cancel()
 	id := state.ID.ValueString()
 	plan.ID = state.ID
+
+	// Values unknown when planning skip the checks there; nothing that needs a new database is done here.
+	if !plan.Region.Equal(state.Region) || !plan.HighAvailability.Equal(state.HighAvailability) ||
+		majorVersion(plan.Version.ValueString()) != majorVersion(state.Version.ValueString()) {
+		resp.Diagnostics.AddError("Can't change region, version or high_availability",
+			"Database "+id+" would have to be deleted and created again. Terraform won't do that to a database.")
+		return
+	}
 
 	if !plan.Name.Equal(state.Name) {
 		if err := r.client.RenameInstance(ctx, id, plan.Name.ValueString()); err != nil {
@@ -380,6 +437,9 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 }
 
 func (r *databaseResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var state databaseModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
@@ -467,8 +527,8 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		diags.AddError("Couldn't read database "+id, err.Error())
 		return true, diags
 	}
-	if inst.PricingTier.ProductGroup != "" && inst.PricingTier.ProductGroup != databaseGroup {
-		diags.AddError("Not a database", fmt.Sprintf("Instance %s is a %s, not a PostgreSQL database.", id, inst.PricingTier.ProductGroup))
+	if inst.PricingTier.Product != "" && !isPostgres(inst.PricingTier) {
+		diags.AddError("Not a database", fmt.Sprintf("Instance %s runs %s, not PostgreSQL.", id, inst.PricingTier.Product))
 		return true, diags
 	}
 	if locations == nil {
@@ -486,7 +546,6 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 	m.Region = types.StringValue(regionOf(inst.Location, locations))
 	m.HighAvailability = types.BoolValue(inst.Copies > 1)
 	m.Status = types.StringValue(inst.Status)
-	m.Port = types.Int64Value(inst.Port)
 	m.StorageSizeGB = types.Int64Value(sizeGB(inst))
 	m.AutoGrow = types.BoolValue(inst.EnableAutoScale)
 	m.AutoGrowLimitGB = types.Int64Value(inst.AutoScalingLimitGb)
@@ -500,23 +559,30 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		engine = imageVersion(inst.DockerImage.Version)
 	}
 	m.EngineVersion = types.StringValue(engine)
-	// A version written as 17.6 stays as written while 17.6 runs.
-	if !(m.Version.ValueString() != "" && m.Version.ValueString() == engine) {
+	// The version stays as written (17, or 17.6 after a minor update) while the major is the same.
+	if m.Version.IsNull() || m.Version.IsUnknown() || majorVersion(m.Version.ValueString()) != majorVersion(engine) {
 		m.Version = types.StringValue(majorVersion(engine))
 	}
 
-	m.Host, m.PooledPort, m.ReadOnlyPort = types.StringNull(), types.Int64Null(), types.Int64Null()
-	if conn, err := r.client.GetConnection(ctx, id); err == nil {
+	conn, err := r.client.GetConnection(ctx, id)
+	switch {
+	case err == nil:
 		m.Host = types.StringValue(conn.Host)
-		if conn.Port != 0 {
-			m.Port = types.Int64Value(conn.Port)
+		m.Port = types.Int64Value(conn.Port)
+		m.PooledPort = types.Int64PointerValue(conn.PooledPort)
+		m.ReadOnlyPort = types.Int64PointerValue(conn.ReadOnlyPort)
+	case client.IsNotFound(err):
+		// Answered only while the database is active: the address stays as it was.
+		if m.Host.IsUnknown() {
+			m.Host = types.StringNull()
 		}
-		if conn.PooledPort != nil {
-			m.PooledPort = types.Int64Value(*conn.PooledPort)
+		for _, v := range []*types.Int64{&m.Port, &m.PooledPort, &m.ReadOnlyPort} {
+			if v.IsUnknown() {
+				*v = types.Int64Null()
+			}
 		}
-		if conn.ReadOnlyPort != nil {
-			m.ReadOnlyPort = types.Int64Value(*conn.ReadOnlyPort)
-		}
+	default:
+		diags.AddError("Couldn't read how to connect to database "+id, err.Error())
 	}
 	return true, diags
 }

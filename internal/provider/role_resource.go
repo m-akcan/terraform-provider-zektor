@@ -89,11 +89,12 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				},
 			},
 			"superuser": schema.BoolAttribute{
-				MarkdownDescription: "Make it a superuser with full access, like the database's default role. `attributes` is then ignored.",
-				Optional:            true,
-				Computed:            true,
-				Default:             booldefault.StaticBool(false),
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
+				MarkdownDescription: "Make it a role like the database's default one: a superuser, or an owner with full access to the data " +
+					"on databases that don't allow superusers. `attributes` is then ignored.",
+				Optional:      true,
+				Computed:      true,
+				Default:       booldefault.StaticBool(false),
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
 			},
 			"attributes": schema.SetAttribute{
 				MarkdownDescription: "Predefined PostgreSQL roles to grant, such as `pg_read_all_data` for a read-only role or " +
@@ -145,6 +146,9 @@ func (r *roleResource) ImportState(ctx context.Context, req resource.ImportState
 }
 
 func (r *roleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var plan roleModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
@@ -177,6 +181,9 @@ func (r *roleResource) Create(ctx context.Context, req resource.CreateRequest, r
 }
 
 func (r *roleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var state roleModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
@@ -185,7 +192,17 @@ func (r *roleResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 
 	roles, err := r.client.ListRoles(ctx, state.DatabaseID.ValueString())
 	if client.IsNotFound(err) {
-		resp.State.RemoveResource(ctx) // the database is gone, and its roles with it
+		gone, status, err := databaseGone(ctx, r.client, state.DatabaseID.ValueString())
+		switch {
+		case err != nil:
+			resp.Diagnostics.AddError("Couldn't read the roles", err.Error())
+		case gone:
+			resp.State.RemoveResource(ctx) // the database is gone, and its roles with it
+		default:
+			// Kept as it was: removing it would lose the password for good.
+			resp.Diagnostics.AddWarning("Role "+state.Name.ValueString()+" not checked",
+				"Database "+state.DatabaseID.ValueString()+" is "+status+", so its roles can't be read until it is active again.")
+		}
 		return
 	}
 	if err != nil {
@@ -237,13 +254,23 @@ func (r *roleResource) Update(ctx context.Context, req resource.UpdateRequest, r
 }
 
 func (r *roleResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var state roleModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	err := r.client.DeleteRole(ctx, state.DatabaseID.ValueString(), state.ID.ValueString())
-	if err != nil && !client.IsNotFound(err) {
+	if client.IsNotFound(err) {
+		if gone, status, checkErr := databaseGone(ctx, r.client, state.DatabaseID.ValueString()); checkErr == nil && !gone && status != "active" && status != "maintenance" {
+			resp.Diagnostics.AddError("Couldn't delete role "+state.Name.ValueString(),
+				"Database "+state.DatabaseID.ValueString()+" is "+status+". Try again once it is active.")
+		}
+		return // gone already
+	}
+	if err != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("id"), "Couldn't delete role "+state.Name.ValueString(), err.Error())
 	}
 }

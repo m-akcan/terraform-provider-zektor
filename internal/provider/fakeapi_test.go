@@ -28,6 +28,8 @@ type fakeAPI struct {
 
 	// Background actions fail with this message when set.
 	failActions string
+	// Changing automatic growth fails with this message when set.
+	failStorage string
 
 	// What was asked of it, for assertions.
 	scales []map[string]any
@@ -61,6 +63,7 @@ var fakeImages = map[int]string{
 	11: "ghcr.io/cloudnative-pg/postgresql:16.10-standard-trixie",
 	12: "ghcr.io/cloudnative-pg/postgresql:17.6-standard-trixie",
 	13: "ghcr.io/cloudnative-pg/postgresql:18.1-standard-trixie",
+	14: "ghcr.io/cloudnative-pg/postgresql:17.8-standard-trixie", // a later minor update, not offered for new databases
 }
 
 func newFakeAPI(t *testing.T) *fakeAPI {
@@ -203,7 +206,7 @@ func (f *fakeAPI) create(w http.ResponseWriter, body map[string]any) {
 	}
 	inst := &fakeInstance{
 		ID: f.id(), Name: body["name"].(string), Status: "active", TierID: tier["id"].(int), ImageID: image,
-		Location: int(body["location"].(float64)), Copies: copies, StorageMb: tier["storageMb"].(int), AutoScaleLimitGb: 50,
+		Location: int(body["location"].(float64)), Copies: copies, StorageMb: tier["storageMb"].(int),
 	}
 	f.instances[inst.ID] = inst
 	write(w, 201, map[string]any{"instanceId": inst.ID, "actionId": f.id()})
@@ -211,6 +214,12 @@ func (f *fakeAPI) create(w http.ResponseWriter, body map[string]any) {
 
 func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeInstance, rest []string, body map[string]any) {
 	sub := strings.Join(rest, "/")
+	// Like the backend, these answer only while the database is active.
+	if (strings.HasPrefix(sub, "roles") || strings.HasPrefix(sub, "ip-rules") || sub == "connection") &&
+		inst.Status != "active" && inst.Status != "maintenance" {
+		text(w, 404, "Instance not found or not active")
+		return
+	}
 	switch {
 	case r.Method == "GET" && sub == "":
 		write(w, 200, f.instanceJSON(inst))
@@ -237,12 +246,22 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		inst.StorageMb = size * 1024
 		write(w, 202, map[string]any{"id": f.id()})
 	case r.Method == "PATCH" && sub == "storage":
+		if f.failStorage != "" {
+			text(w, 400, f.failStorage)
+			return
+		}
+		autoScale, limit := inst.AutoScale, inst.AutoScaleLimitGb
 		if v, ok := body["enableAutoScale"].(bool); ok {
-			inst.AutoScale = v
+			autoScale = v
 		}
 		if v, ok := body["autoScalingLimitGb"].(float64); ok {
-			inst.AutoScaleLimitGb = int(v)
+			limit = int(v)
 		}
+		if current := (inst.StorageMb + 1023) / 1024; autoScale && limit <= current {
+			text(w, 400, fmt.Sprintf("Set a maximum size above the current %d GB to turn on automatic growth.", current))
+			return
+		}
+		inst.AutoScale, inst.AutoScaleLimitGb = autoScale, limit
 		write(w, 200, f.instanceJSON(inst))
 	case r.Method == "GET" && sub == "connection":
 		write(w, 200, map[string]any{"type": "postgres", "host": "eu-edge.zektor.io", "port": 5432, "pooledPort": 6432, "roles": []any{}})

@@ -68,6 +68,9 @@ func (d *plansDataSource) Configure(_ context.Context, req datasource.ConfigureR
 }
 
 func (d *plansDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
+	if notConfigured(d.client, &resp.Diagnostics) {
+		return
+	}
 	tiers, err := d.client.ListPlans(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Couldn't read the plans", err.Error())
@@ -77,7 +80,7 @@ func (d *plansDataSource) Read(ctx context.Context, _ datasource.ReadRequest, re
 
 	out := plansModel{Plans: []planModel{}}
 	for _, t := range tiers {
-		if t.ProductGroup != databaseGroup {
+		if !isPostgres(t) {
 			continue
 		}
 		versions := []string{}
@@ -149,6 +152,9 @@ func (d *regionsDataSource) Configure(_ context.Context, req datasource.Configur
 }
 
 func (d *regionsDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
+	if notConfigured(d.client, &resp.Diagnostics) {
+		return
+	}
 	locations, err := d.client.ListLocations(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Couldn't read the regions", err.Error())

@@ -61,7 +61,14 @@ func (r *ipRuleResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"cidr": schema.StringAttribute{
 				MarkdownDescription: "An IPv4 or IPv6 address (`203.0.113.7`) or range (`203.0.113.0/24`).",
 				Required:            true,
-				PlanModifiers:       replace,
+				// 203.0.113.7 and 203.0.113.7/32 are the same rule: only a different range replaces it.
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(
+					func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+						before, _ := normalizeCIDR(req.StateValue.ValueString())
+						after, _ := normalizeCIDR(req.PlanValue.ValueString())
+						resp.RequiresReplace = before != after
+					},
+					"Replaced when the range changes.", "Replaced when the range changes.")},
 			},
 			"role_id": schema.StringAttribute{
 				MarkdownDescription: "Id of a `zektor_role`: the rule then applies to that role only. Leave it out for the whole database.",
@@ -72,7 +79,7 @@ func (r *ipRuleResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				MarkdownDescription: "A note on what the address is, such as `office`.",
 				Optional:            true,
 				PlanModifiers:       replace,
-				Validators:          []validator.String{stringvalidator.LengthAtMost(128)},
+				Validators:          []validator.String{stringvalidator.LengthBetween(1, 128)},
 			},
 		},
 	}
@@ -98,6 +105,9 @@ func (r *ipRuleResource) ImportState(ctx context.Context, req resource.ImportSta
 }
 
 func (r *ipRuleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var plan ipRuleModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
@@ -127,6 +137,9 @@ func (r *ipRuleResource) Create(ctx context.Context, req resource.CreateRequest,
 }
 
 func (r *ipRuleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var state ipRuleModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
@@ -135,7 +148,16 @@ func (r *ipRuleResource) Read(ctx context.Context, req resource.ReadRequest, res
 
 	rules, err := r.client.ListIPRules(ctx, state.DatabaseID.ValueString())
 	if client.IsNotFound(err) {
-		resp.State.RemoveResource(ctx)
+		gone, status, err := databaseGone(ctx, r.client, state.DatabaseID.ValueString())
+		switch {
+		case err != nil:
+			resp.Diagnostics.AddError("Couldn't read the IP rules", err.Error())
+		case gone:
+			resp.State.RemoveResource(ctx)
+		default:
+			resp.Diagnostics.AddWarning("IP rule "+state.Cidr.ValueString()+" not checked",
+				"Database "+state.DatabaseID.ValueString()+" is "+status+", so its IP rules can't be read until it is active again.")
+		}
 		return
 	}
 	if err != nil {
@@ -176,13 +198,24 @@ func (r *ipRuleResource) Update(ctx context.Context, req resource.UpdateRequest,
 }
 
 func (r *ipRuleResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	if notConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
 	var state ipRuleModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	err := r.client.DeleteIPRule(ctx, state.DatabaseID.ValueString(), state.ID.ValueString())
-	if err != nil && !client.IsNotFound(err) {
+	if client.IsNotFound(err) {
+		// Gone already, unless it is the database that can't be reached: then the rule still applies.
+		if gone, status, checkErr := databaseGone(ctx, r.client, state.DatabaseID.ValueString()); checkErr == nil && !gone && status != "active" && status != "maintenance" {
+			resp.Diagnostics.AddError("Couldn't delete the IP rule for "+state.Cidr.ValueString(),
+				"Database "+state.DatabaseID.ValueString()+" is "+status+", and the rule still applies. Try again once it is active.")
+		}
+		return
+	}
+	if err != nil {
 		resp.Diagnostics.AddError("Couldn't delete the IP rule for "+state.Cidr.ValueString(), err.Error())
 	}
 }

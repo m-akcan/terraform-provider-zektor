@@ -45,7 +45,7 @@ output "database_url" {
 ### Optional
 
 - `attributes` (Set of String) Predefined PostgreSQL roles to grant, such as `pg_read_all_data` for a read-only role or `pg_read_all_data` and `pg_write_all_data` for an application.
-- `superuser` (Boolean) Make it a superuser with full access, like the database's default role. `attributes` is then ignored.
+- `superuser` (Boolean) Make it a role like the database's default one: a superuser, or an owner with full access to the data on databases that don't allow superusers. `attributes` is then ignored.
 
 ### Read-Only
 

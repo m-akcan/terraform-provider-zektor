@@ -42,17 +42,17 @@ resource "zektor_database" "payments" {
 
 ### Required
 
-- `name` (String) Name shown in the dashboard. Changing it renames the database.
+- `name` (String) Name shown in the dashboard: letters, digits and hyphens, starting with a letter or digit, 3 to 64 characters. Changing it renames the database.
 - `plan` (String) Plan name, such as `AKPG-10`; see the `zektor_plans` data source. Changing it moves the database to the new plan (a short restart).
 - `region` (String) Region code: `fsn1` (Germany) or `hel1` (Finland); see the `zektor_regions` data source. Can't be changed after creation.
 
 ### Optional
 
-- `auto_grow` (Boolean) Grow storage automatically when it is 80 % full.
-- `auto_grow_limit_gb` (Number) Largest size automatic growth may reach, in GB.
+- `auto_grow` (Boolean) Grow storage automatically when it is 80 % full. Needs `auto_grow_limit_gb`.
+- `auto_grow_limit_gb` (Number) Largest size automatic growth may reach, in GB. Must be above the database's size.
 - `high_availability` (Boolean) Run three copies on separate servers with automatic failover. Every copy is billed. Can't be changed after creation.
-- `storage_gb` (Number) Least storage the database should have, in GB. Storage grows online and never shrinks, so lowering this below `storage_size_gb` is an error. Leave it out to keep what the plan includes. Automatic growth can take the database above it.
-- `version` (String) PostgreSQL major version, such as `18`. Defaults to the plan's default. Can't be changed by Terraform: upgrade in the dashboard under Settings → Version, then set the new version here.
+- `storage_gb` (Number) Least storage the database should have, in GB: raising it above `storage_size_gb` grows the storage online. Storage never shrinks, so lowering it changes nothing. Leave it out to keep what the plan includes. Automatic growth can take the database above it.
+- `version` (String) PostgreSQL major version, such as `18` (or a full one, such as `18.1`, to create it on that release). Defaults to the plan's default. The major version can't be changed by Terraform: upgrade in the dashboard under Settings → Version, then set the new version here.
 
 ### Read-Only
 

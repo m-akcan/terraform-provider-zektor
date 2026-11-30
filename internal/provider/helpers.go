@@ -16,8 +16,18 @@ import (
 	"github.com/m-akcan/terraform-provider-zektor/internal/client"
 )
 
-// The plan group the provider manages.
-const databaseGroup = "database"
+// isPostgres reports whether a plan runs PostgreSQL, which is all the provider manages.
+func isPostgres(t client.PricingTier) bool { return strings.EqualFold(t.Product, "postgres") }
+
+// notConfigured reports, as an error, a provider whose token or address wasn't known yet.
+func notConfigured(c *client.Client, diags *diag.Diagnostics) bool {
+	if c != nil {
+		return false
+	}
+	diags.AddError("Provider not configured",
+		"The zektor provider's token or api_url is only known after apply. Set them to values known when planning.")
+	return true
+}
 
 var leadingVersion = regexp.MustCompile(`^\d+(?:\.\d+)*`)
 
@@ -46,7 +56,7 @@ func majorVersion(version string) string {
 func findPlan(tiers []client.PricingTier, name string) (*client.PricingTier, error) {
 	var names []string
 	for i := range tiers {
-		if tiers[i].ProductGroup != databaseGroup {
+		if !isPostgres(tiers[i]) {
 			continue
 		}
 		if strings.EqualFold(tiers[i].Name, name) {
@@ -137,7 +147,7 @@ func normalizeCIDR(input string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("%q is not an IP address or CIDR range", input)
 		}
-		return netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()).String(), nil
+		return netip.PrefixFrom(addr, addr.BitLen()).String(), nil
 	}
 	prefix, err := netip.ParsePrefix(value)
 	if err != nil {
@@ -181,4 +191,18 @@ func importChild(ctx context.Context, req resource.ImportStateRequest, resp *res
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("database_id"), parent)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), child)...)
+}
+
+// databaseGone tells a deleted database from one that is only not active: the roles
+// and IP rules routes answer 404 for both, while the database itself still answers
+// with its status (suspended, creating, error).
+func databaseGone(ctx context.Context, c *client.Client, id string) (gone bool, status string, err error) {
+	inst, err := c.GetInstance(ctx, id)
+	if client.IsNotFound(err) {
+		return true, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	return false, inst.Status, nil
 }

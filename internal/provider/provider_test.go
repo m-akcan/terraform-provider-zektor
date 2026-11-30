@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -75,6 +76,7 @@ func TestLifecycle(t *testing.T) {
 	f := newFakeAPI(t)
 	base := dbConfig{Name: "orders", Plan: "AKPG-5", Region: "fsn1", Version: "17", StorageGB: 10}
 	updated := base
+	var officeID string
 	updated.Name, updated.Plan, updated.StorageGB = "orders-prod", "akpg-10", 20
 
 	resource.UnitTest(t, resource.TestCase{
@@ -163,10 +165,43 @@ func TestLifecycle(t *testing.T) {
 				Config:      fullConfig(f, dbConfig{Name: "orders-prod", Plan: "AKPG-10", Region: "fsn1", Version: "17", StorageGB: 20, HA: true}),
 				ExpectError: regexp.MustCompile(`Can't change high_availability`),
 			},
-			// Storage never shrinks.
+			// storage_gb is a minimum: below what automatic growth reached, it asks for nothing.
 			{
-				Config:      fullConfig(f, dbConfig{Name: "orders-prod", Plan: "AKPG-10", Region: "fsn1", Version: "17", StorageGB: 25}),
-				ExpectError: regexp.MustCompile(`Storage never shrinks`),
+				Config: fullConfig(f, dbConfig{Name: "orders-prod", Plan: "akpg-10", Region: "fsn1", Version: "17", StorageGB: 25}),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.main", "storage_size_gb", "30"),
+					func(*terraform.State) error {
+						if len(f.grows) != 2 {
+							return fmt.Errorf("expected no further grow, got %v", f.grows)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config: fullConfig(f, updated),
+			},
+			// Suspended (unpaid): roles and rules can't be read, and stay in the state with their passwords.
+			{
+				PreConfig: f.with(func() {
+					for _, i := range f.instances {
+						i.Status = "suspended"
+					}
+				}),
+				Config:   fullConfig(f, updated),
+				PlanOnly: true,
+			},
+			{
+				PreConfig: f.with(func() {
+					for _, i := range f.instances {
+						i.Status = "active"
+					}
+				}),
+				RefreshState: true,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestMatchResourceAttr("zektor_role.app", "password", regexp.MustCompile(`^pw-\d+$`)),
+					resource.TestCheckResourceAttr("zektor_database.main", "host", "eu-edge.zektor.io"),
+				),
 			},
 			// Upgraded in the dashboard: the plan says so instead of replacing the database.
 			{
@@ -190,7 +225,10 @@ func TestLifecycle(t *testing.T) {
 			// Import, compared with a refreshed state (plan-only steps don't save one).
 			{
 				RefreshState: true,
-				Check:        resource.TestCheckResourceAttr("zektor_database.main", "storage_size_gb", "30"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.main", "storage_size_gb", "30"),
+					capture(&officeID, "zektor_ip_rule.office"),
+				),
 			},
 			{
 				ResourceName:            "zektor_database.main",
@@ -211,6 +249,25 @@ func TestLifecycle(t *testing.T) {
 				ImportStateIdFunc:       childID("zektor_ip_rule.office"),
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"cidr"},
+			},
+			// An imported rule reads 203.0.113.7/32 where the configuration says 203.0.113.7: updated, not replaced.
+			{
+				Config: forget(fullConfig(f, updated), "zektor_ip_rule", "office"),
+			},
+			{
+				Config:             fullConfig(f, updated),
+				ResourceName:       "zektor_ip_rule.office",
+				ImportState:        true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return officeID, nil },
+				ImportStatePersist: true,
+				Check:              resource.TestCheckResourceAttr("zektor_ip_rule.office", "cidr", "203.0.113.7/32"),
+			},
+			{
+				Config: fullConfig(f, updated),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("zektor_ip_rule.office", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.TestCheckResourceAttr("zektor_ip_rule.office", "cidr", "203.0.113.7"),
 			},
 			// Deleted outside Terraform: planned again rather than an error.
 			{
@@ -253,7 +310,7 @@ func TestHighAvailabilityAndDefaults(t *testing.T) {
 		Steps: []resource.TestStep{{
 			Config: providerBlock(f) + `
 resource "zektor_database" "ha" {
-  name              = "ha"
+  name              = "ha-db"
   plan              = "AKPG-80"
   region            = "fsn1"
   high_availability = true
@@ -282,22 +339,22 @@ func TestValidation(t *testing.T) {
 	f := newFakeAPI(t)
 	cases := map[string]struct{ config, err string }{
 		"unknown plan": {`resource "zektor_database" "x" {
-  name = "x"
+  name = "xyz"
   plan = "AKPG-7"
   region = "fsn1"
 }`, `no database plan "AKPG-7"`},
 		"cache plan": {`resource "zektor_database" "x" {
-  name = "x"
+  name = "xyz"
   plan = "AKVK-1"
   region = "fsn1"
 }`, `no database plan "AKVK-1"`},
 		"unknown region": {`resource "zektor_database" "x" {
-  name = "x"
+  name = "xyz"
   plan = "AKPG-5"
   region = "nbg1"
 }`, `can't be created in "nbg1"`},
 		"version not offered": {`resource "zektor_database" "x" {
-  name = "x"
+  name = "xyz"
   plan = "AKPG-5"
   region = "fsn1"
   version = "15"
@@ -310,6 +367,40 @@ func TestValidation(t *testing.T) {
   database_id = "1"
   name = "1app"
 }`, `must start with a letter`},
+		"auto grow without a limit": {`resource "zektor_database" "x" {
+  name = "abc"
+  plan = "AKPG-5"
+  region = "fsn1"
+  auto_grow = true
+}`, `Automatic growth needs a limit`},
+		"limit below storage": {`resource "zektor_database" "x" {
+  name = "abc"
+  plan = "AKPG-5"
+  region = "fsn1"
+  storage_gb = 50
+  auto_grow = true
+  auto_grow_limit_gb = 50
+}`, `must be above storage_gb`},
+		"region in capitals": {`resource "zektor_database" "x" {
+  name = "abc"
+  plan = "AKPG-5"
+  region = "FSN1"
+}`, `region code in lower case`},
+		"short name": {`resource "zektor_database" "x" {
+  name = "ab"
+  plan = "AKPG-5"
+  region = "fsn1"
+}`, `string length must be between 3 and 64`},
+		"name with underscore": {`resource "zektor_database" "x" {
+  name = "my_db"
+  plan = "AKPG-5"
+  region = "fsn1"
+}`, `only letters, digits and hyphens`},
+		"empty description": {`resource "zektor_ip_rule" "x" {
+  database_id = "1"
+  cidr = "203.0.113.7"
+  description = ""
+}`, `string length must be between 1 and 128`},
 		"bad attribute": {`resource "zektor_role" "x" {
   database_id = "1"
   name = "app"
@@ -333,7 +424,7 @@ func TestFailedCreateIsKept(t *testing.T) {
 	f.failActions = "No server has room in fsn1 right now."
 	config := providerBlock(f) + `
 resource "zektor_database" "x" {
-  name   = "x"
+  name   = "xyz"
   plan   = "AKPG-5"
   region = "fsn1"
 }
@@ -357,4 +448,116 @@ resource "zektor_database" "x" {
 			},
 		},
 	})
+}
+
+// Setting up storage after the database exists fails: the apply warns and the next
+// one finishes the job, without replacing the database.
+func TestStorageFailureAfterCreateKeepsDatabase(t *testing.T) {
+	f := newFakeAPI(t)
+	f.failStorage = "Automatic storage growth isn't available yet."
+	config := providerBlock(f) + `
+resource "zektor_database" "x" {
+  name               = "xyz"
+  plan               = "AKPG-5"
+  region             = "fsn1"
+  auto_grow          = true
+  auto_grow_limit_gb = 40
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: config, ExpectNonEmptyPlan: true},
+			{
+				PreConfig: f.with(func() { f.failStorage = "" }),
+				Config:    config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("zektor_database.x", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "auto_grow", "true"),
+					func(*terraform.State) error {
+						if len(f.instances) != 1 {
+							return fmt.Errorf("the database was created %d times", len(f.instances))
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// A full version stays as written, through a minor update and an import.
+func TestFullVersion(t *testing.T) {
+	f := newFakeAPI(t)
+	var dbID string
+	config := providerBlock(f) + `
+resource "zektor_database" "x" {
+  name    = "xyz"
+  plan    = "AKPG-5"
+  region  = "hel1"
+  version = "17.6"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "version", "17.6"),
+					resource.TestCheckResourceAttr("zektor_database.x", "region", "hel1"),
+					func(s *terraform.State) error {
+						dbID = s.RootModule().Resources["zektor_database.x"].Primary.ID
+						return nil
+					},
+				),
+			},
+			{
+				PreConfig: f.with(func() {
+					for _, i := range f.instances {
+						i.ImageID = 14
+					}
+				}),
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				Config: forget(config, "zektor_database", "x"),
+			},
+			{
+				Config:             config,
+				ResourceName:       "zektor_database.x",
+				ImportState:        true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return dbID, nil },
+				ImportStatePersist: true,
+				Check:              resource.TestCheckResourceAttr("zektor_database.x", "version", "17"),
+			},
+			{
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "version", "17.6"),
+					resource.TestCheckResourceAttr("zektor_database.x", "engine_version", "17.8"),
+				),
+			},
+		},
+	})
+}
+
+// capture saves a child resource's import ID while it is still in the state.
+func capture(into *string, name string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		id, err := childID(name)(s)
+		*into = id
+		return err
+	}
+}
+
+// forget drops a resource from the configuration with a removed block, so Terraform
+// lets go of it without deleting it, ready to be imported again.
+func forget(config, kind, name string) string {
+	start := strings.Index(config, fmt.Sprintf("resource %q %q {", kind, name))
+	end := start + strings.Index(config[start:], "\n}\n") + 3
+	return config[:start] + fmt.Sprintf("removed {\n  from = %s.%s\n  lifecycle {\n    destroy = false\n  }\n}\n", kind, name) + config[end:]
 }
