@@ -11,7 +11,7 @@ import (
 )
 
 // Generates docs/ from the schema and the examples/ and templates/ folders.
-//go:generate go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs generate --provider-name zektor
+//go:generate go tool tfplugindocs generate --provider-name zektor
 
 // version is set by goreleaser at release.
 var version = "dev"

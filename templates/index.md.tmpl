@@ -1,0 +1,64 @@
+---
+page_title: "Zektor Provider"
+description: |-
+  Manage Zektor.io PostgreSQL databases, their roles and IP rules.
+---
+
+# Zektor Provider
+
+Manages [Zektor.io](https://zektor.io) managed PostgreSQL in the EU: databases, the roles you connect as, and the
+addresses allowed to connect.
+
+## Authentication
+
+Create an access token in the dashboard under **Settings → Access tokens** and put it in `ZEKTOR_TOKEN`:
+
+```shell
+export ZEKTOR_TOKEN="zk_..."
+```
+
+The token needs these scopes:
+
+| To | Scope |
+|----|-------|
+| read databases, plans and regions | `instances:read` |
+| create, rename, resize databases; IP rules | `instances:write` |
+| delete databases | `instances:delete` |
+| create and delete roles | `roles:write` |
+
+A token pinned to one database can manage only that database, and can't create new ones.
+
+## Example
+
+{{ tffile "examples/provider/provider.tf" }}
+
+```terraform
+resource "zektor_database" "orders" {
+  name    = "orders"
+  plan    = "AKPG-10"
+  region  = "fsn1"
+  version = "18"
+}
+
+resource "zektor_role" "app" {
+  database_id = zektor_database.orders.id
+  name        = "app"
+  attributes  = ["pg_read_all_data", "pg_write_all_data"]
+}
+
+output "database_url" {
+  value     = zektor_role.app.connection_string
+  sensitive = true
+}
+```
+
+## Your data is safe from a bad plan
+
+Terraform never replaces a `zektor_database`. Changing `region`, `version` or `high_availability` stops the plan with an
+error instead of deleting the database and creating a new one, and storage can only grow. Deleting a database still
+works as usual: remove the resource, or run `terraform destroy`.
+
+Role passwords exist only in the answer to creating the role, so Terraform keeps them in its state as sensitive values.
+Keep your state somewhere private.
+
+{{ .SchemaMarkdown | trimspace }}
