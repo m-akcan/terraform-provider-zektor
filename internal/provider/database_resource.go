@@ -533,9 +533,8 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 	plan.ID = state.ID
 
 	// Values unknown when planning skip the checks there; nothing that needs a new database is done here.
-	if !plan.Region.Equal(state.Region) || !plan.HighAvailability.Equal(state.HighAvailability) ||
-		majorVersion(plan.Version.ValueString()) != majorVersion(state.Version.ValueString()) {
-		resp.Diagnostics.AddError("Can't change region, version or high_availability",
+	if attrs := unchangeable(plan, state); len(attrs) > 0 {
+		resp.Diagnostics.AddError("Can't change "+strings.Join(attrs, ", "),
 			"Database "+id+" would have to be deleted and created again. Terraform won't do that to a database.")
 		return
 	}
@@ -599,6 +598,22 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+}
+
+// unchangeable names what would change from state to plan that needs a new
+// database. As in ModifyPlan, a value the state doesn't have yet changes nothing.
+func unchangeable(plan, state databaseModel) []string {
+	var attrs []string
+	if state.Region.ValueString() != "" && plan.Region.ValueString() != state.Region.ValueString() {
+		attrs = append(attrs, "region")
+	}
+	if v := majorVersion(state.Version.ValueString()); v != "" && majorVersion(plan.Version.ValueString()) != v {
+		attrs = append(attrs, "version")
+	}
+	if !state.HighAvailability.IsNull() && !plan.HighAvailability.Equal(state.HighAvailability) {
+		attrs = append(attrs, "high_availability")
+	}
+	return attrs
 }
 
 func (r *databaseResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
