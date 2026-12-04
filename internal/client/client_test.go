@@ -181,3 +181,22 @@ func TestWaitTellsFailureFromUnknown(t *testing.T) {
 		t.Fatalf("a stopped wait: got %v", err)
 	}
 }
+
+// A poll that hangs past the client's own timeout is tried again too.
+func TestWaitRetriesHungPoll(t *testing.T) {
+	var polls atomic.Int32
+	cl := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if polls.Add(1) == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"status":1}`))
+	})
+	cl.HTTP.Timeout = 50 * time.Millisecond
+	if err := cl.WaitForAction(context.Background(), 1, "Creating"); err != nil || polls.Load() != 2 {
+		t.Fatalf("got %v after %d polls", err, polls.Load())
+	}
+}

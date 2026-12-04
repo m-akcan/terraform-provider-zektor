@@ -268,7 +268,9 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 // a failed creation leaves a failureMessage; a database that ran and then went into
 // error (a failed move, say) holds data and is left alone, with a warning.
 func (r *databaseResource) failedCreation(ctx context.Context, state databaseModel, resp *resource.ModifyPlanResponse) bool {
-	if state.Status.ValueString() != "error" || r.client == nil {
+	// A host is known once the database was active: then it may hold data, whatever
+	// the API says about its creation.
+	if state.Status.ValueString() != "error" || !state.Host.IsNull() || r.client == nil {
 		return false
 	}
 	id := state.ID.ValueString()
@@ -437,9 +439,10 @@ func (r *databaseResource) mayExist(err error, name string) string {
 }
 
 // findCreated is the database a create whose answer was lost made: the only one
-// with that name created since started (with a few minutes for clocks apart), or nil.
+// with that name, creating or active, created since started (with a few minutes for
+// clocks apart), or nil.
 func (r *databaseResource) findCreated(ctx context.Context, name string, started time.Time) *client.Instance {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
 	var list []client.Instance
 	if err := r.client.Retry(ctx, func() (err error) {
@@ -451,7 +454,8 @@ func (r *databaseResource) findCreated(ctx context.Context, name string, started
 	var found *client.Instance
 	for i := range list {
 		created, ok := list[i].Created()
-		if list[i].Name != name || list[i].IsBranch || !isPostgres(list[i].PricingTier) || !ok || created.Before(started.Add(-5*time.Minute)) {
+		if list[i].Name != name || list[i].IsBranch || !isPostgres(list[i].PricingTier) || !ok || created.Before(started.Add(-5*time.Minute)) ||
+			(list[i].Status != "creating" && list[i].Status != "active") {
 			continue
 		}
 		if found != nil {

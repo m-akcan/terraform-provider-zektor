@@ -57,11 +57,9 @@ type Error struct {
 func (e *Error) Error() string { return e.Message }
 
 // IsTransient reports whether err may pass when the request is sent again: no
-// answer at all, a server or gateway error, or a rate limit.
+// answer at all (a client timeout included), a server or gateway error, or a rate
+// limit. Whether the caller has stopped waiting is for its context to say.
 func IsTransient(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
 	var apiErr *Error
 	if errors.As(err, &apiErr) {
 		return apiErr.Status >= 500 || apiErr.Status == http.StatusTooManyRequests
@@ -91,7 +89,7 @@ func (c *Client) Retry(ctx context.Context, fn func() error) error {
 	wait := c.PollInterval
 	for {
 		err := fn()
-		if err == nil || !IsTransient(err) {
+		if err == nil || !IsTransient(err) || ctx.Err() != nil {
 			return err
 		}
 		select {

@@ -103,7 +103,7 @@ func TestCreateKeptWhenProgressUnreadable(t *testing.T) {
 // untainted; the next apply finishes setting it up.
 func TestCreateKeptWhenWaitStops(t *testing.T) {
 	defer func(d time.Duration) { actionTimeout = d }(actionTimeout)
-	actionTimeout = 300 * time.Millisecond
+	actionTimeout = time.Second
 
 	f := newFakeAPI(t)
 	f.creatingPolls = 1 << 30
@@ -152,7 +152,7 @@ resource "zektor_database" "x" {
 // the natural fix, isn't refused.
 func TestFailedCreationFoundLaterIsReplaced(t *testing.T) {
 	defer func(d time.Duration) { actionTimeout = d }(actionTimeout)
-	actionTimeout = 300 * time.Millisecond
+	actionTimeout = time.Second
 
 	f := newFakeAPI(t)
 	f.creatingPolls = 1 << 30
@@ -192,6 +192,16 @@ func TestDatabaseInErrorAfterRunningIsKept(t *testing.T) {
 				PreConfig: f.with(func() {
 					for _, i := range f.instances {
 						i.Status = "error"
+					}
+				}),
+				Config:   simpleDatabase(f, "fsn1"),
+				PlanOnly: true,
+			},
+			// Even when a failed creation is on record for it.
+			{
+				PreConfig: f.with(func() {
+					for _, i := range f.instances {
+						i.FailureMessage = "No server has room in fsn1 right now."
 					}
 				}),
 				Config:   simpleDatabase(f, "fsn1"),
