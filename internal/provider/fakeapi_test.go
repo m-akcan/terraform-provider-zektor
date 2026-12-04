@@ -31,6 +31,9 @@ type fakeAPI struct {
 	// Changing automatic growth fails with this message when set.
 	failStorage string
 
+	// intercept, when set, sees every request first and answers it by returning true.
+	intercept func(w http.ResponseWriter, r *http.Request) bool
+
 	// What was asked of it, for assertions.
 	scales []map[string]any
 	grows  []int
@@ -142,10 +145,21 @@ func write(w http.ResponseWriter, status int, body any) {
 	}
 }
 
-func text(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+// problem answers an error as the backend's exception handler does: problem+json with the sentence in detail.
+func problem(w http.ResponseWriter, status int, detail string) {
+	w.Header().Set("Content-Type", "application/problem+json; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = w.Write([]byte(msg))
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"type": "https://tools.ietf.org/html/rfc9110", "title": http.StatusText(status), "status": status,
+		"detail": detail, "traceId": "00-test-00",
+	})
+}
+
+// gatewayError is the proxy in front of the API answering for it.
+func gatewayError(w http.ResponseWriter, status int) {
+	w.Header().Set("Content-Type", "text/html")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte("<html><body>Bad gateway</body></html>"))
 }
 
 func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +168,9 @@ func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
 
 	if r.Header.Get("Authorization") != "Bearer "+fakeToken {
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if f.intercept != nil && f.intercept(w, r) {
 		return
 	}
 	var body map[string]any
@@ -180,20 +197,20 @@ func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
 	case len(parts) >= 3 && parts[1] == "instances":
 		inst, ok := f.instances[num(2)]
 		if !ok || inst.Deleted {
-			text(w, 404, "Instance not found")
+			problem(w, 404, "Instance not found")
 			return
 		}
 		f.instance(w, r, inst, parts[3:], body)
 	default:
 		f.t.Errorf("fake API: unexpected %s", route)
-		text(w, 404, "Not found")
+		problem(w, 404, "Not found")
 	}
 }
 
 func (f *fakeAPI) create(w http.ResponseWriter, body map[string]any) {
 	tier := f.tier(int(body["priceId"].(float64)))
 	if tier == nil {
-		text(w, 400, "Unknown plan")
+		problem(w, 400, "Unknown plan")
 		return
 	}
 	image := 13 // the newest is the default
@@ -217,7 +234,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 	// Like the backend, these answer only while the database is active.
 	if (strings.HasPrefix(sub, "roles") || strings.HasPrefix(sub, "ip-rules") || sub == "connection") &&
 		inst.Status != "active" && inst.Status != "maintenance" {
-		text(w, 404, "Instance not found or not active")
+		problem(w, 404, "Instance not found or not active")
 		return
 	}
 	switch {
@@ -239,7 +256,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 	case r.Method == "POST" && sub == "storage/grow":
 		size := int(body["sizeGb"].(float64))
 		if size*1024 <= inst.StorageMb {
-			text(w, 400, "Storage can only grow.")
+			problem(w, 400, "Storage can only grow.")
 			return
 		}
 		f.grows = append(f.grows, size)
@@ -247,7 +264,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		write(w, 202, map[string]any{"id": f.id()})
 	case r.Method == "PATCH" && sub == "storage":
 		if f.failStorage != "" {
-			text(w, 400, f.failStorage)
+			problem(w, 400, f.failStorage)
 			return
 		}
 		autoScale, limit := inst.AutoScale, inst.AutoScaleLimitGb
@@ -258,7 +275,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 			limit = int(v)
 		}
 		if current := (inst.StorageMb + 1023) / 1024; autoScale && limit <= current {
-			text(w, 400, fmt.Sprintf("Set a maximum size above the current %d GB to turn on automatic growth.", current))
+			problem(w, 400, fmt.Sprintf("Set a maximum size above the current %d GB to turn on automatic growth.", current))
 			return
 		}
 		inst.AutoScale, inst.AutoScaleLimitGb = autoScale, limit
@@ -277,7 +294,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		name := body["name"].(string)
 		for _, role := range f.roles {
 			if role.InstanceID == inst.ID && !role.Deleted && role.Name == name {
-				text(w, 409, fmt.Sprintf("A role named '%s' already exists.", name))
+				problem(w, 409, fmt.Sprintf("A role named '%s' already exists.", name))
 				return
 			}
 		}
@@ -299,7 +316,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		id, _ := strconv.Atoi(rest[1])
 		role, ok := f.roles[id]
 		if !ok || role.Deleted || role.InstanceID != inst.ID {
-			text(w, 404, "Role not found")
+			problem(w, 404, "Role not found")
 			return
 		}
 		role.Deleted = true
@@ -315,7 +332,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 	case r.Method == "POST" && sub == "ip-rules":
 		cidr, ok := fakeNormalize(body["cidr"].(string))
 		if !ok {
-			text(w, 400, fmt.Sprintf("'%s' is not a valid IP address or CIDR range.", body["cidr"]))
+			problem(w, 400, fmt.Sprintf("'%s' is not a valid IP address or CIDR range.", body["cidr"]))
 			return
 		}
 		rule := &fakeRule{ID: f.id(), InstanceID: inst.ID, Cidr: cidr}
@@ -331,14 +348,14 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 	case r.Method == "DELETE" && len(rest) == 2 && rest[0] == "ip-rules":
 		id, _ := strconv.Atoi(rest[1])
 		if _, ok := f.rules[id]; !ok {
-			text(w, 404, "Rule not found")
+			problem(w, 404, "Rule not found")
 			return
 		}
 		delete(f.rules, id)
 		w.WriteHeader(204)
 	default:
 		f.t.Errorf("fake API: unexpected %s %s", r.Method, r.URL.Path)
-		text(w, 404, "Not found")
+		problem(w, 404, "Not found")
 	}
 }
 

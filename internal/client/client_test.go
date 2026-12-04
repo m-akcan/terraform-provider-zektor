@@ -34,6 +34,7 @@ func TestErrorMessages(t *testing.T) {
 		{"bad token", 401, "", "", "token was rejected"},
 		{"missing scope", 403, "", "", "Settings → Access tokens"},
 		{"bare not found", 404, "text/plain", "Not found", "If the token is pinned"},
+		{"problem not found", 404, "application/problem+json", `{"title":"Not Found","status":404,"detail":"Instance not found","traceId":"00-1"}`, "Instance not found"},
 		{"empty", 500, "", "", "The request failed (HTTP 500)."},
 	}
 	for _, c := range cases {

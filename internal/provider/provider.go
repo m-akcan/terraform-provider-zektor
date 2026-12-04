@@ -4,6 +4,7 @@ package provider
 import (
 	"context"
 	"os"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -16,6 +17,9 @@ import (
 )
 
 var _ provider.Provider = (*zektorProvider)(nil)
+
+// pollInterval, when set, replaces how often the client checks background work. Tests shorten it.
+var pollInterval time.Duration
 
 type zektorProvider struct {
 	version string
@@ -83,6 +87,9 @@ func (p *zektorProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 
 	c := client.New(apiURL, token, "terraform-provider-zektor/"+p.version)
+	if pollInterval > 0 {
+		c.PollInterval = pollInterval
+	}
 	resp.ResourceData = c
 	resp.DataSourceData = c
 }
