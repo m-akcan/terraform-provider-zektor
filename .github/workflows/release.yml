@@ -1,5 +1,5 @@
 # Publishes a release for the Terraform Registry when a v* tag is pushed.
-# Needs two repository secrets: GPG_PRIVATE_KEY (ASCII-armored) and PASSPHRASE.
+# Needs the repository secret GPG_PRIVATE_KEY (ASCII-armored, no passphrase; scripts/release-key-setup.sh).
 name: Release
 on:
   push:
@@ -27,7 +27,6 @@ jobs:
         id: import_gpg
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.PASSPHRASE }}
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
