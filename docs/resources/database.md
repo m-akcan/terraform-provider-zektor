@@ -4,14 +4,14 @@ page_title: "zektor_database Resource - zektor"
 subcategory: ""
 description: |-
   A managed PostgreSQL database.
-  Terraform never replaces a database: region, version and high_availability can't be changed once it exists, and a plan that would change them stops with an error instead of deleting your data. The one exception is a database whose creation failed: it never held data, so the next apply replaces it. If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state and the next apply finishes setting it up. Credentials come from zektor_role.
+  Terraform never replaces a database: region, version and high_availability can't be changed once it exists, and a plan that would change them stops with an error instead of deleting your data. A database whose creation failed stays in the state in status error, with a warning; delete it with terraform destroy. If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state and the next apply finishes setting it up. Destroying waits up to 2 minutes for the database to be torn down; a longer teardown finishes in the background. Credentials come from zektor_role.
 ---
 
 # zektor_database (Resource)
 
 A managed PostgreSQL database.
 
-Terraform never replaces a database: `region`, `version` and `high_availability` can't be changed once it exists, and a plan that would change them stops with an error instead of deleting your data. The one exception is a database whose creation failed: it never held data, so the next apply replaces it. If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state and the next apply finishes setting it up. Credentials come from `zektor_role`.
+Terraform never replaces a database: `region`, `version` and `high_availability` can't be changed once it exists, and a plan that would change them stops with an error instead of deleting your data. A database whose creation failed stays in the state in status `error`, with a warning; delete it with `terraform destroy`. If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state and the next apply finishes setting it up. Destroying waits up to 2 minutes for the database to be torn down; a longer teardown finishes in the background. Credentials come from `zektor_role`.
 
 ## Example Usage
 
