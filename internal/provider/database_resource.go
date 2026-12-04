@@ -123,7 +123,7 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 			"storage_gb": schema.Int64Attribute{
 				MarkdownDescription: "Least storage the database should have, in GB: raising it above `storage_size_gb` grows the storage " +
 					"online. Storage never shrinks, so lowering it changes nothing. Leave it out to keep what the plan includes. " +
-					"Automatic growth can take the database above it.",
+					"Automatic growth can take the database above it. Storage above what the plan includes is billed at €0.15 (net) per GB and month.",
 				Optional:   true,
 				Validators: []validator.Int64{int64validator.Between(1, 1000)},
 			},
