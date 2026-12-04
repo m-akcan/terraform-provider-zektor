@@ -523,3 +523,44 @@ func TestRefreshSkipsRegionList(t *testing.T) {
 		},
 	})
 }
+
+// A database in error or suspended can still be destroyed with its roles and IP
+// rules, which the API can't reach then: they are let go with a warning.
+func TestDestroyWithChildrenOfUnreachableDatabase(t *testing.T) {
+	for _, status := range []string{"error", "suspended"} {
+		t.Run(status, func(t *testing.T) {
+			f := newFakeAPI(t)
+			config := simpleDatabase(f, "fsn1") + `
+resource "zektor_role" "r" {
+  database_id = zektor_database.x.id
+  name        = "app"
+}
+
+resource "zektor_ip_rule" "office" {
+  database_id = zektor_database.x.id
+  cidr        = "203.0.113.7"
+}
+`
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: factories,
+				Steps: []resource.TestStep{
+					{Config: config},
+					{
+						PreConfig: f.with(func() {
+							for _, i := range f.instances {
+								i.Status = status
+							}
+						}),
+						Config: providerBlock(f),
+						Check: func(*terraform.State) error {
+							if i, _, _ := f.live(); i != 0 {
+								return fmt.Errorf("the database wasn't deleted")
+							}
+							return nil
+						},
+					},
+				},
+			})
+		})
+	}
+}

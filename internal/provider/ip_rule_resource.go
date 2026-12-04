@@ -220,6 +220,13 @@ func (r *ipRuleResource) Delete(ctx context.Context, req resource.DeleteRequest,
 		if checkErr == nil && gone {
 			return
 		}
+		if checkErr == nil && childUnreachable(status) {
+			// Failing here would keep the database from ever being destroyed.
+			resp.Diagnostics.AddWarning("IP rule for "+state.Cidr.ValueString()+" not deleted",
+				"Database "+state.DatabaseID.ValueString()+" is "+status+", so its IP rules can't be reached. Terraform lets go of the rule; "+
+					"it may still apply to the database until the database is deleted.")
+			return
+		}
 		why := "its IP rules can't be reached right now"
 		if status != "" && status != "active" && status != "maintenance" {
 			why = "it is " + status

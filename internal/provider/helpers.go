@@ -193,6 +193,13 @@ func importChild(ctx context.Context, req resource.ImportStateRequest, resp *res
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), child)...)
 }
 
+// childUnreachable reports whether a database's roles and IP rules can't be reached
+// in this status, and won't be until it changes (or for good): the API answers their
+// routes only while it is active or in maintenance.
+func childUnreachable(status string) bool {
+	return status == "error" || status == "suspended" || status == "deleting"
+}
+
 // databaseGone tells a deleted database from one that is only not active: the roles
 // and IP rules routes answer 404 for both, while the database itself still answers
 // with its status (suspended, creating, error).

@@ -271,6 +271,11 @@ func (r *roleResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 		case checkErr != nil:
 			resp.Diagnostics.AddError("Couldn't delete role "+state.Name.ValueString(),
 				"The role may still exist: database "+state.DatabaseID.ValueString()+" couldn't be checked. "+checkErr.Error())
+		case !gone && childUnreachable(status):
+			// Failing here would keep the database from ever being destroyed.
+			resp.Diagnostics.AddWarning("Role "+state.Name.ValueString()+" not deleted",
+				"Database "+state.DatabaseID.ValueString()+" is "+status+", so its roles can't be reached. Terraform lets go of the role; "+
+					"it may still exist inside the database until the database is deleted.")
 		case !gone && status != "active" && status != "maintenance":
 			resp.Diagnostics.AddError("Couldn't delete role "+state.Name.ValueString(),
 				"Database "+state.DatabaseID.ValueString()+" is "+status+". Try again once it is active.")
