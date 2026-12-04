@@ -58,4 +58,5 @@ provider_installation {
 ## Releasing
 
 Push a tag like `v0.1.0`. The Release workflow builds every platform with GoReleaser and signs the checksums with the
-GPG key in the `GPG_PRIVATE_KEY` and `PASSPHRASE` secrets; the Terraform Registry picks the release up from there.
+GPG key in the `GPG_PRIVATE_KEY` secret (made once by `scripts/release-key-setup.sh`); the Terraform Registry picks the
+release up from there.
