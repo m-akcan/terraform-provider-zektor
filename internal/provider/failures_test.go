@@ -247,3 +247,41 @@ resource "zektor_role" "r" {
 		},
 	})
 }
+
+// R3: automatic growth enlarges the storage between plan and apply. An unrelated
+// change, a rename, used to fail with "Provider produced inconsistent result",
+// since the plan had promised the old size.
+func TestAutoGrowDuringUpdate(t *testing.T) {
+	f := newFakeAPI(t)
+	config := func(name string) string {
+		return providerBlock(f) + fmt.Sprintf(`
+resource "zektor_database" "x" {
+  name               = %q
+  plan               = "AKPG-5"
+  region             = "fsn1"
+  auto_grow          = true
+  auto_grow_limit_gb = 40
+}
+`, name)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: config("xyz")},
+			{
+				PreConfig: f.with(func() {
+					f.intercept = func(_ http.ResponseWriter, r *http.Request) bool {
+						if r.Method == "PATCH" && strings.Count(r.URL.Path, "/") == 3 {
+							for _, i := range f.instances {
+								i.StorageMb += 2 * 1024
+							}
+						}
+						return false
+					}
+				}),
+				Config: config("xyz-renamed"),
+				Check:  resource.TestCheckResourceAttr("zektor_database.x", "storage_size_gb", "7"),
+			},
+		},
+	})
+}

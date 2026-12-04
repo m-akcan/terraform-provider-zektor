@@ -252,9 +252,11 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 			"Create a new database with the setting you want and move your data.")
 	}
 
-	// The size changes with a grow or a plan change, and otherwise stays.
+	// The size stays unless the database is changed: automatic growth or the
+	// dashboard can grow it between plan and apply. A storage_gb above it is a change
+	// even when nothing else is (a grow that failed before).
 	grows := !plan.StorageGB.IsNull() && (plan.StorageGB.IsUnknown() || plan.StorageGB.ValueInt64() > state.StorageSizeGB.ValueInt64())
-	if grows || !plan.Plan.Equal(state.Plan) {
+	if grows || !req.Plan.Raw.Equal(req.State.Raw) {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_size_gb"), types.Int64Unknown())...)
 	} else {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_size_gb"), state.StorageSizeGB)...)
