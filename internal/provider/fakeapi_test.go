@@ -37,6 +37,9 @@ type fakeAPI struct {
 	creatingPolls int
 	// The next this many polls of any action answer a gateway error.
 	actionErrors int
+	// Creating a database drops the connection before answering, as a network
+	// failure after the backend accepted it would.
+	loseCreateAnswer bool
 	// A deleted database answers as deleting to this many requests before it is gone.
 	// Like the backend's teardown, which takes minutes, it outlasts a test by default.
 	teardownRequests int
@@ -56,6 +59,7 @@ type fakeInstance struct {
 	ID, TierID, ImageID, Location, Copies int
 	Name, Status, FailureMessage          string
 	StorageMb, AutoScaleLimitGb, Teardown int
+	CreateAction                          int
 	AutoScale, Deleted                    bool
 	CreatedAt                             time.Time
 }
@@ -252,6 +256,15 @@ func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(w, 200, f.poll(num(2), a))
+	case route == "GET /api/instances":
+		// Like the backend, the list leaves out databases in error.
+		list := []any{}
+		for _, i := range f.instances {
+			if !i.Deleted && i.Status != "error" {
+				list = append(list, f.instanceJSON(i))
+			}
+		}
+		write(w, 200, list)
 	case route == "POST /api/instances":
 		f.create(w, body)
 	case len(parts) >= 3 && parts[1] == "instances":
@@ -291,7 +304,11 @@ func (f *fakeAPI) create(w http.ResponseWriter, body map[string]any) {
 		Location: int(body["location"].(float64)), Copies: copies, StorageMb: tier["storageMb"].(int), CreatedAt: time.Now(),
 	}
 	f.instances[inst.ID] = inst
-	write(w, 201, map[string]any{"instanceId": inst.ID, "actionId": f.newAction(inst.ID, true, f.creatingPolls)})
+	inst.CreateAction = f.newAction(inst.ID, true, f.creatingPolls)
+	if f.loseCreateAnswer {
+		panic(http.ErrAbortHandler)
+	}
+	write(w, 201, map[string]any{"instanceId": inst.ID, "actionId": inst.CreateAction})
 }
 
 func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeInstance, rest []string, body map[string]any) {
@@ -304,6 +321,10 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 	}
 	switch {
 	case r.Method == "GET" && sub == "":
+		if inst.Status == "creating" {
+			// Creating goes on whether or not anyone polls its action.
+			f.poll(inst.CreateAction, f.actions[inst.CreateAction])
+		}
 		write(w, 200, f.instanceJSON(inst))
 	case r.Method == "PATCH" && sub == "":
 		inst.Name = body["name"].(string)

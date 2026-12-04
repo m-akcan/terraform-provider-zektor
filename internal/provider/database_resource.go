@@ -335,10 +335,18 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 		body.Copies = &copies
 	}
 
+	started := time.Now()
 	created, err := r.client.CreateInstance(ctx, body)
+	var lost *client.Instance
 	if err != nil {
-		resp.Diagnostics.AddError("Couldn't create the database", err.Error())
-		return
+		if client.AnswerLost(err) {
+			lost = r.findCreated(ctx, body.Name, started)
+		}
+		if lost == nil {
+			resp.Diagnostics.AddError("Couldn't create the database", err.Error()+r.mayExist(err, body.Name))
+			return
+		}
+		created = &client.CreateInstanceResponse{InstanceID: lost.ID}
 	}
 	id := strconv.FormatInt(created.InstanceID, 10)
 
@@ -347,7 +355,11 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	plan.ID = types.StringValue(id)
 	resp.Diagnostics.Append(resp.State.Set(ctx, withoutUnknowns(plan))...)
 
-	if err := r.client.WaitForAction(ctx, created.ActionID, "Creating database "+id); err != nil {
+	wait := func() error { return r.client.WaitForAction(ctx, created.ActionID, "Creating database "+id) }
+	if lost != nil {
+		wait = func() error { return r.waitCreated(ctx, id) }
+	}
+	if err := wait(); err != nil {
 		if !r.createdAnyway(ctx, id, err, &resp.Diagnostics) {
 			return
 		}
@@ -412,6 +424,69 @@ func (r *databaseResource) createdAnyway(ctx context.Context, id string, waitErr
 	diags.AddWarning("Database "+id+" isn't ready yet",
 		waitErr.Error()+"\n\nIt is kept in the state. Run terraform apply again once it is active to finish setting it up.")
 	return false
+}
+
+// mayExist is what the error about a create whose answer was lost adds: the
+// database may exist anyway.
+func (r *databaseResource) mayExist(err error, name string) string {
+	if !client.AnswerLost(err) {
+		return ""
+	}
+	return fmt.Sprintf("\n\nThe API may have created it anyway, and it would be billed. Look for a database named %q in the dashboard. "+
+		"If it is there, import it with terraform import <resource address> <its id>, or delete it.", name)
+}
+
+// findCreated is the database a create whose answer was lost made: the only one
+// with that name created since started (with a few minutes for clocks apart), or nil.
+func (r *databaseResource) findCreated(ctx context.Context, name string, started time.Time) *client.Instance {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	var list []client.Instance
+	if err := r.client.Retry(ctx, func() (err error) {
+		list, err = r.client.ListInstances(ctx)
+		return err
+	}); err != nil {
+		return nil
+	}
+	var found *client.Instance
+	for i := range list {
+		created, ok := list[i].Created()
+		if list[i].Name != name || list[i].IsBranch || !isPostgres(list[i].PricingTier) || !ok || created.Before(started.Add(-5*time.Minute)) {
+			continue
+		}
+		if found != nil {
+			return nil // two: can't tell which
+		}
+		found = &list[i]
+	}
+	return found
+}
+
+// waitCreated waits for a database whose creation can't be followed by its action,
+// as WaitForAction would: nil once it is active, *client.ActionFailedError in error.
+func (r *databaseResource) waitCreated(ctx context.Context, id string) error {
+	what := "Creating database " + id
+	for {
+		var inst *client.Instance
+		err := r.client.Retry(ctx, func() (err error) {
+			inst, err = r.client.GetInstance(ctx, id)
+			return err
+		})
+		switch {
+		case ctx.Err() != nil:
+			return fmt.Errorf("%s is still running: %w. Check it in the dashboard", what, ctx.Err())
+		case err != nil:
+			return fmt.Errorf("%s was accepted, but its progress couldn't be read: %w", what, err)
+		case inst.Status == "active":
+			return nil
+		case inst.Status == "error":
+			return &client.ActionFailedError{What: what, Reason: failureMessage(inst)}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(r.client.PollInterval):
+		}
+	}
 }
 
 func failureMessage(inst *client.Instance) string {

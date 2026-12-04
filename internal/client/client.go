@@ -70,6 +70,18 @@ func IsTransient(err error) bool {
 	return errors.As(err, &urlErr)
 }
 
+// AnswerLost reports whether a request may have been carried out although its
+// answer never arrived: the connection failed or was given up, or a gateway in front
+// of the API answered for it.
+func AnswerLost(err error) bool {
+	var apiErr *Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == 502 || apiErr.Status == 504 || (apiErr.Status >= 520 && apiErr.Status <= 530)
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
 // maxBackoff is the longest Retry waits between two tries.
 const maxBackoff = time.Minute
 
@@ -300,6 +312,17 @@ type Instance struct {
 	AutoScalingLimitGb int64        `json:"autoScalingLimitGb"`
 	StorageGrowable    bool         `json:"storageGrowable"`
 	StorageMaxGb       int64        `json:"storageMaxGb"`
+	CreatedAt          string       `json:"createdAt"`
+}
+
+// Created is when the instance was created; false when the API didn't say.
+func (i *Instance) Created() (time.Time, bool) {
+	if t, err := time.Parse(time.RFC3339Nano, i.CreatedAt); err == nil {
+		return t, true
+	}
+	// Without a zone it is UTC.
+	t, err := time.Parse("2006-01-02T15:04:05.999999999", i.CreatedAt)
+	return t, err == nil
 }
 
 type CreateInstanceRequest struct {
@@ -321,6 +344,12 @@ type Connection struct {
 	Port         int64  `json:"port"`
 	PooledPort   *int64 `json:"pooledPort"`
 	ReadOnlyPort *int64 `json:"readOnlyPort"`
+}
+
+// ListInstances is the account's databases and caches, without those in error.
+func (c *Client) ListInstances(ctx context.Context) ([]Instance, error) {
+	var out []Instance
+	return out, c.do(ctx, http.MethodGet, "/api/instances", nil, &out)
 }
 
 func (c *Client) GetInstance(ctx context.Context, id string) (*Instance, error) {

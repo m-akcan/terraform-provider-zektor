@@ -397,3 +397,45 @@ resource "zektor_database" "x" {
 		},
 	})
 }
+
+// R6: the answer to creating a database is lost after the backend accepted it. The
+// database exists and is billed, so it is found by its name and taken into the state.
+func TestCreateAdoptsDatabaseWhenAnswerLost(t *testing.T) {
+	f := newFakeAPI(t)
+	f.loseCreateAnswer = true
+	f.creatingPolls = 2
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: simpleDatabase(f, "fsn1"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "status", "active"),
+					resource.TestCheckResourceAttr("zektor_database.x", "host", "eu-edge.zektor.io"),
+					createdOnce(f),
+				),
+			},
+		},
+	})
+}
+
+// R6: when no database by that name turns up, the error says one may exist anyway
+// and how to import it.
+func TestCreateAnswerLostAndNothingFound(t *testing.T) {
+	f := newFakeAPI(t)
+	f.intercept = func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "POST" && r.URL.Path == "/api/instances" {
+			panic(http.ErrAbortHandler)
+		}
+		return false
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config:      simpleDatabase(f, "fsn1"),
+				ExpectError: regexp.MustCompile(`(?s)may have created it.*terraform import`),
+			},
+		},
+	})
+}
