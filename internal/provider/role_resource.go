@@ -264,11 +264,18 @@ func (r *roleResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	}
 	err := r.client.DeleteRole(ctx, state.DatabaseID.ValueString(), state.ID.ValueString())
 	if client.IsNotFound(err) {
-		if gone, status, checkErr := databaseGone(ctx, r.client, state.DatabaseID.ValueString()); checkErr == nil && !gone && status != "active" && status != "maintenance" {
+		// Gone already when its database is gone, or answers while active. Otherwise the
+		// roles can't be reached, and the role may well still exist.
+		gone, status, checkErr := databaseGone(ctx, r.client, state.DatabaseID.ValueString())
+		switch {
+		case checkErr != nil:
+			resp.Diagnostics.AddError("Couldn't delete role "+state.Name.ValueString(),
+				"The role may still exist: database "+state.DatabaseID.ValueString()+" couldn't be checked. "+checkErr.Error())
+		case !gone && status != "active" && status != "maintenance":
 			resp.Diagnostics.AddError("Couldn't delete role "+state.Name.ValueString(),
 				"Database "+state.DatabaseID.ValueString()+" is "+status+". Try again once it is active.")
 		}
-		return // gone already
+		return
 	}
 	if err != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("id"), "Couldn't delete role "+state.Name.ValueString(), err.Error())

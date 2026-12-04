@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -188,6 +189,60 @@ func TestDatabaseInErrorAfterRunningIsKept(t *testing.T) {
 				}),
 				Config:   simpleDatabase(f, "fsn1"),
 				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// R2: deleting a role answers 404 while its database is suspended. When the check of
+// the database then fails too, the role is not taken for deleted: it still exists.
+func TestRoleDeleteKeptWhenDatabaseUnreadable(t *testing.T) {
+	f := newFakeAPI(t)
+	base := simpleDatabase(f, "fsn1")
+	withRole := base + `
+resource "zektor_role" "r" {
+  database_id = zektor_database.x.id
+  name        = "app"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: withRole},
+			{
+				PreConfig: f.with(func() {
+					for _, i := range f.instances {
+						i.Status = "suspended"
+					}
+					roleDeleteSeen := false
+					f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+						if r.Method == "DELETE" && strings.Contains(r.URL.Path, "/roles/") {
+							roleDeleteSeen = true
+						} else if roleDeleteSeen && r.Method == "GET" && strings.Count(r.URL.Path, "/") == 3 {
+							roleDeleteSeen = false
+							problem(w, 500, "An unexpected error occurred.")
+							return true
+						}
+						return false
+					}
+				}),
+				Config:      base,
+				ExpectError: regexp.MustCompile(`Couldn't delete role app`),
+			},
+			{
+				PreConfig: f.with(func() {
+					f.intercept = nil
+					for _, i := range f.instances {
+						i.Status = "active"
+					}
+				}),
+				Config: base,
+				Check: func(*terraform.State) error {
+					if _, roles, _ := f.live(); roles != 0 {
+						return fmt.Errorf("the role was left behind")
+					}
+					return nil
+				},
 			},
 		},
 	})
