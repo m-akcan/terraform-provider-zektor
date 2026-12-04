@@ -355,3 +355,45 @@ func TestDatabaseBeingDeletedIsGone(t *testing.T) {
 		},
 	})
 }
+
+// R5: reading the database back after an update fails. The update was made, so the
+// apply warns instead of writing unknown values to the state, which Terraform
+// reports as a provider bug.
+func TestUpdateReadBackFails(t *testing.T) {
+	f := newFakeAPI(t)
+	config := func(name string) string {
+		return providerBlock(f) + fmt.Sprintf(`
+resource "zektor_database" "x" {
+  name   = %q
+  plan   = "AKPG-5"
+  region = "fsn1"
+}
+`, name)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: config("xyz")},
+			{
+				PreConfig: f.with(func() {
+					renamed := false
+					f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+						if isInstance(r, "PATCH") {
+							renamed = true
+						} else if renamed && isInstance(r, "GET") {
+							renamed = false
+							problem(w, 500, "An unexpected error occurred.")
+							return true
+						}
+						return false
+					}
+				}),
+				Config: config("xyz-renamed"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "name", "xyz-renamed"),
+					resource.TestCheckResourceAttr("zektor_database.x", "status", "active"),
+				),
+			},
+		},
+	})
+}

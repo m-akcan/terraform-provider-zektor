@@ -506,8 +506,23 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	_, diags := r.read(ctx, &plan, nil)
-	resp.Diagnostics.Append(diags...)
+	planned := plan
+	found, diags := r.read(ctx, &plan, nil)
+	if !found || diags.HasError() {
+		// The change was made. What couldn't be read back stays as it was, never
+		// unknown, and the next refresh reads it again.
+		plan = fillUnknowns(planned, state)
+	}
+	if !found {
+		resp.Diagnostics.AddError("Database "+id+" is gone", "It wasn't found after the update.")
+	}
+	for _, d := range diags {
+		if d.Severity() == diag.SeverityError {
+			resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+"\n\nDatabase "+id+" was changed; the next refresh reads it again.")
+		} else {
+			resp.Diagnostics.Append(d)
+		}
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
@@ -672,29 +687,33 @@ func sizeGB(inst *client.Instance) int64 {
 
 // withoutUnknowns is the model with unknown computed values as null, so it can be
 // saved before they are known.
-func withoutUnknowns(m databaseModel) databaseModel {
-	nullS := func(v *types.String) {
+func withoutUnknowns(m databaseModel) databaseModel { return fillUnknowns(m, databaseModel{}) }
+
+// fillUnknowns is the model with unknown computed values taken from known, where the
+// zero model stands for null.
+func fillUnknowns(m, known databaseModel) databaseModel {
+	str := func(v *types.String, k types.String) {
 		if v.IsUnknown() {
-			*v = types.StringNull()
+			*v = k
 		}
 	}
-	nullI := func(v *types.Int64) {
+	num := func(v *types.Int64, k types.Int64) {
 		if v.IsUnknown() {
-			*v = types.Int64Null()
+			*v = k
 		}
 	}
-	nullS(&m.Version)
-	nullS(&m.EngineVersion)
-	nullS(&m.Status)
-	nullS(&m.Host)
-	nullS(&m.DatabaseName)
-	nullI(&m.StorageSizeGB)
-	nullI(&m.Port)
-	nullI(&m.PooledPort)
-	nullI(&m.ReadOnlyPort)
-	nullI(&m.AutoGrowLimitGB)
+	str(&m.Version, known.Version)
+	str(&m.EngineVersion, known.EngineVersion)
+	str(&m.Status, known.Status)
+	str(&m.Host, known.Host)
+	str(&m.DatabaseName, known.DatabaseName)
+	num(&m.StorageSizeGB, known.StorageSizeGB)
+	num(&m.Port, known.Port)
+	num(&m.PooledPort, known.PooledPort)
+	num(&m.ReadOnlyPort, known.ReadOnlyPort)
+	num(&m.AutoGrowLimitGB, known.AutoGrowLimitGB)
 	if m.AutoGrow.IsUnknown() {
-		m.AutoGrow = types.BoolNull()
+		m.AutoGrow = known.AutoGrow
 	}
 	return m
 }
