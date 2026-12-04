@@ -439,3 +439,31 @@ func TestCreateAnswerLostAndNothingFound(t *testing.T) {
 		},
 	})
 }
+
+// R8: refreshing a database in a known region doesn't ask for the region list, which
+// the API builds by asking the hosting provider.
+func TestRefreshSkipsRegionList(t *testing.T) {
+	f := newFakeAPI(t)
+	reads := 0
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: simpleDatabase(f, "hel1"),
+				Check:  func(*terraform.State) error { reads = f.locationReads; return nil },
+			},
+			{
+				RefreshState: true,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "region", "hel1"),
+					func(*terraform.State) error {
+						if f.locationReads != reads {
+							return fmt.Errorf("a refresh read the region list %d times", f.locationReads-reads)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}

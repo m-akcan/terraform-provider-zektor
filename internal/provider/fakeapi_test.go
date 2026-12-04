@@ -50,9 +50,10 @@ type fakeAPI struct {
 	intercept func(w http.ResponseWriter, r *http.Request) bool
 
 	// What was asked of it, for assertions.
-	scales  []map[string]any
-	grows   []int
-	deletes int
+	scales        []map[string]any
+	grows         []int
+	deletes       int
+	locationReads int
 }
 
 type fakeInstance struct {
@@ -243,6 +244,7 @@ func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
 	case route == "GET /api/instances/pricing-tiers":
 		write(w, 200, f.tiers)
 	case route == "GET /api/instances/available-locations":
+		f.locationReads++
 		write(w, 200, f.locations)
 	case strings.HasPrefix(route, "GET /api/actions/"):
 		if f.actionErrors > 0 {

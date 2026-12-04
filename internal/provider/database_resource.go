@@ -710,8 +710,9 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		diags.AddError("Not a database", fmt.Sprintf("Instance %s runs %s, not PostgreSQL.", id, inst.PricingTier.Product))
 		return true, diags
 	}
-	if locations == nil {
-		// Without the list (it asks the hosting provider), the known regions still map.
+	if _, known := regionByCity[strings.ToLower(inst.Location)]; locations == nil && !known {
+		// The list asks the hosting provider, so only a city not known here needs it.
+		// Without it the city still maps to something.
 		locations, _ = r.client.ListLocations(ctx)
 	}
 
