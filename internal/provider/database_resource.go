@@ -317,6 +317,9 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	}
 
 	created, err := r.client.CreateInstance(ctx, body)
+	if err == nil && created.InstanceID == 0 {
+		err = errors.New("the API accepted the request, but its answer named no database")
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Couldn't create the database", err.Error()+mayExist(err, body.Name))
 		return
@@ -339,9 +342,12 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	// delete it. What wasn't done shows up as a difference, and the next apply retries.
 	planned := plan
 	storageDiags := r.applyStorage(ctx, id, plan, databaseModel{})
-	_, readDiags := r.read(ctx, &plan, locations)
-	if readDiags.HasError() {
+	found, readDiags := r.read(ctx, &plan, locations)
+	if readDiags.HasError() || !found {
 		plan = withoutUnknowns(planned)
+	}
+	if !found {
+		readDiags.AddError("Database "+id+" wasn't found", "It wasn't found right after it was created; the next refresh checks it again.")
 	}
 	if storageDiags.HasError() {
 		// Recorded as asked for, so the apply is consistent; the next refresh shows what it is.
@@ -389,9 +395,11 @@ func (r *databaseResource) createdAnyway(ctx context.Context, id string, waitErr
 }
 
 // mayExist is what the error about a create without a clear answer adds: the
-// database may exist anyway.
+// database may exist anyway. Only a refusal (4xx, a rate limit included) says
+// nothing was done; no answer, a broken one or a 5xx doesn't.
 func mayExist(err error, name string) string {
-	if !client.AnswerLost(err) {
+	var apiErr *client.Error
+	if errors.As(err, &apiErr) && apiErr.Status < 500 {
 		return ""
 	}
 	return fmt.Sprintf("\n\nThe API may have created it anyway, and it would be billed. Look for a database named %q in the dashboard. "+

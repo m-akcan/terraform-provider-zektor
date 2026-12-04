@@ -216,6 +216,49 @@ resource "zektor_database" "x" {
 				Config: config(20),
 				Check:  resource.TestCheckResourceAttr("zektor_database.x", "storage_size_gb", "20"),
 			},
+			{
+				Config: strings.Replace(config(20), "AKPG-5", "AKPG-10", 1),
+				Check:  resource.TestCheckResourceAttr("zektor_database.x", "plan", "AKPG-10"),
+			},
+		},
+	})
+}
+
+// An action that reports failure while the change is missing (the storage didn't
+// grow) failed: the apply says so.
+func TestActionFailedAndChangeMissing(t *testing.T) {
+	f := newFakeAPI(t)
+	config := func(storage int) string {
+		return providerBlock(f) + fmt.Sprintf(`
+resource "zektor_database" "x" {
+  name       = "xyz"
+  plan       = "AKPG-5"
+  region     = "fsn1"
+  storage_gb = %d
+}
+`, storage)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: config(5)},
+			{
+				PreConfig: f.with(func() {
+					f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+						switch {
+						case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/storage/grow"):
+							write(w, 202, map[string]any{"id": 999}) // accepted, never done
+						case r.Method == "GET" && r.URL.Path == "/api/actions/999":
+							write(w, 200, map[string]any{"id": 999, "status": 2, "errorMessage": "The volume couldn't be grown."})
+						default:
+							return false
+						}
+						return true
+					}
+				}),
+				Config:      config(20),
+				ExpectError: regexp.MustCompile(`(?s)Growing the storage failed.*couldn't be grown`),
+			},
 		},
 	})
 }
@@ -479,18 +522,58 @@ resource "zektor_database" "x" {
 	})
 }
 
-// R6: the answer to creating a database is lost after the backend accepted it. The
-// error says it may exist and how to import it; Terraform doesn't guess which
-// database is the one.
+// R6: creating a database without a clear answer: the connection dropped, a server
+// error, or a 2xx that names no database. The error says it may exist and how to
+// import it; Terraform doesn't guess which database is the one, and saves no id.
 func TestCreateAnswerLost(t *testing.T) {
+	answers := map[string]func(w http.ResponseWriter){
+		"dropped":      func(http.ResponseWriter) { panic(http.ErrAbortHandler) },
+		"server error": func(w http.ResponseWriter) { problem(w, 500, "An unexpected error occurred.") },
+		"empty body":   func(w http.ResponseWriter) { w.WriteHeader(201) },
+		"broken body":  func(w http.ResponseWriter) { w.WriteHeader(201); _, _ = w.Write([]byte("<html>")) },
+	}
+	for name, answer := range answers {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeAPI(t)
+			f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == "POST" && r.URL.Path == "/api/instances" {
+					answer(w)
+					return true
+				}
+				return false
+			}
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: factories,
+				Steps: []resource.TestStep{
+					{
+						Config:      simpleDatabase(f, "fsn1"),
+						ExpectError: regexp.MustCompile(`(?s)may have created it.*terraform import`),
+					},
+				},
+			})
+		})
+	}
+}
+
+// A new database not found when read back is saved with what is known, not with
+// unknown values Terraform would call a provider bug.
+func TestCreateReadBackNotFound(t *testing.T) {
 	f := newFakeAPI(t)
-	f.loseCreateAnswer = true
+	failed := false
+	f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+		if !failed && isInstance(r, "GET") {
+			failed = true
+			problem(w, 404, "Instance not found")
+			return true
+		}
+		return false
+	}
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
 		Steps: []resource.TestStep{
 			{
-				Config:      simpleDatabase(f, "fsn1"),
-				ExpectError: regexp.MustCompile(`(?s)may have created it.*terraform import`),
+				Config: simpleDatabase(f, "fsn1"),
+				Check:  createdOnce(f),
 			},
 		},
 	})

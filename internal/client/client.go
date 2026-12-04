@@ -68,14 +68,6 @@ func IsTransient(err error) bool {
 	return errors.As(err, &urlErr)
 }
 
-// AnswerLost reports whether a request may have been carried out although no
-// answer says so: the connection failed or was given up, or the API or a gateway in
-// front of it failed. A rate limit is an answer: nothing was done.
-func AnswerLost(err error) bool {
-	var apiErr *Error
-	return IsTransient(err) && !(errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests)
-}
-
 // maxBackoff is the longest Retry waits between two tries, and maxTries how often
 // it tries: with the default poll interval, about four minutes of trouble.
 const (
