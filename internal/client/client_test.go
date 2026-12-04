@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -121,5 +122,60 @@ func TestWaitStopsWithContext(t *testing.T) {
 	defer cancel()
 	if err := cl.WaitForAction(ctx, 1, "Scaling"); err == nil || !strings.Contains(err.Error(), "still running") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A gateway error, a dropped connection or a rate limit while polling is not the
+// action's outcome: the wait goes on.
+func TestWaitRetriesTransientErrors(t *testing.T) {
+	var polls atomic.Int32
+	cl := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		switch polls.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(502)
+			_, _ = w.Write([]byte("<html>Bad gateway</html>"))
+		case 2:
+			w.WriteHeader(503)
+		case 3:
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+		case 4:
+			w.Header().Set("Retry-After", "3000")
+			w.WriteHeader(429)
+		case 5:
+			_, _ = w.Write([]byte(`{"id":1,"status":0}`))
+		default:
+			_, _ = w.Write([]byte(`{"id":1,"status":1}`))
+		}
+	})
+	if err := cl.WaitForAction(context.Background(), 1, "Creating"); err != nil || polls.Load() != 6 {
+		t.Fatalf("got %v after %d polls", err, polls.Load())
+	}
+}
+
+// Only a reported failure is the action failing; anything else leaves its outcome open.
+func TestWaitTellsFailureFromUnknown(t *testing.T) {
+	cl := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/actions/2" {
+			_, _ = w.Write([]byte(`{"id":2,"status":2,"errorMessage":"No server has room."}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(403)
+		_, _ = w.Write([]byte(`{"status":403,"detail":"This token doesn't have the 'instances:read' scope."}`))
+	})
+	var failed *ActionFailedError
+	if err := cl.WaitForAction(context.Background(), 2, "Creating"); !errors.As(err, &failed) {
+		t.Fatalf("a reported failure: got %v", err)
+	}
+	err := cl.WaitForAction(context.Background(), 1, "Creating")
+	if err == nil || errors.As(err, &failed) || !strings.Contains(err.Error(), "couldn't be read") {
+		t.Fatalf("an unreadable action: got %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := cl.WaitForAction(ctx, 2, "Creating"); err == nil || errors.As(err, &failed) {
+		t.Fatalf("a stopped wait: got %v", err)
 	}
 }

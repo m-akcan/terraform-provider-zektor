@@ -69,7 +69,8 @@ output "database_url" {
 
 Terraform never replaces a `zektor_database`. Changing `region`, `version` or `high_availability` stops the plan with an
 error instead of deleting the database and creating a new one, and storage can only grow. Deleting a database still
-works as usual: remove the resource, or run `terraform destroy`.
+works as usual: remove the resource, or run `terraform destroy`. The one exception is a database whose creation failed:
+it never held data, so it is replaced, also when the failure shows only after Terraform stopped waiting for it.
 
 Role passwords exist only in the answer to creating the role, so Terraform keeps them in its state as sensitive values.
 Keep your state somewhere private.

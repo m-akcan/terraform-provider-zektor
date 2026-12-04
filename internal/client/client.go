@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -54,6 +55,41 @@ type Error struct {
 }
 
 func (e *Error) Error() string { return e.Message }
+
+// IsTransient reports whether err may pass when the request is sent again: no
+// answer at all, a server or gateway error, or a rate limit.
+func IsTransient(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var apiErr *Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Status >= 500 || apiErr.Status == http.StatusTooManyRequests
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
+// maxBackoff is the longest Retry waits between two tries.
+const maxBackoff = time.Minute
+
+// Retry calls fn until it succeeds, fails in a way another try won't change, or ctx
+// ends, waiting twice as long after each transient failure.
+func (c *Client) Retry(ctx context.Context, fn func() error) error {
+	wait := c.PollInterval
+	for {
+		err := fn()
+		if err == nil || !IsTransient(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, maxBackoff)
+	}
+}
 
 // IsNotFound reports whether err is a 404: gone, never this account's, or outside a pinned token's instance.
 func IsNotFound(err error) bool {
@@ -370,11 +406,24 @@ func (a *Action) state() string {
 	return raw
 }
 
-// WaitForAction returns when the action succeeded, or with the reason it failed.
+// ActionFailedError is an action that ended in Failure. Every other error from
+// WaitForAction leaves the outcome open: the work may still succeed.
+type ActionFailedError struct {
+	What, Reason string
+}
+
+func (e *ActionFailedError) Error() string { return e.What + " failed: " + e.Reason }
+
+// WaitForAction returns when the action succeeded, with an *ActionFailedError when
+// it failed, or with another error when Terraform stopped waiting or the action
+// can't be read. Errors that may pass, such as a gateway's, are tried again.
 func (c *Client) WaitForAction(ctx context.Context, actionID int64, what string) error {
 	for {
 		var action Action
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/api/actions/%d", actionID), nil, &action); err != nil {
+		err := c.Retry(ctx, func() error {
+			return c.do(ctx, http.MethodGet, fmt.Sprintf("/api/actions/%d", actionID), nil, &action)
+		})
+		if err != nil {
 			if ctx.Err() != nil {
 				return fmt.Errorf("%s is still running: %w. Check it in the dashboard", what, ctx.Err())
 			}
@@ -388,7 +437,7 @@ func (c *Client) WaitForAction(ctx context.Context, actionID int64, what string)
 			if action.ErrorMessage != nil && strings.TrimSpace(*action.ErrorMessage) != "" {
 				reason = strings.TrimSpace(*action.ErrorMessage)
 			}
-			return fmt.Errorf("%s failed: %s", what, reason)
+			return &ActionFailedError{What: what, Reason: reason}
 		}
 		select {
 		case <-ctx.Done():

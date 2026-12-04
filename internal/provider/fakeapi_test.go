@@ -10,10 +10,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeAPI is an in-memory stand-in for the parts of the Zektor API the provider
-// calls, answering in the same shapes. Background actions succeed at once.
+// calls, answering in the same shapes. Background actions succeed on their first
+// poll unless a test asks for a longer one.
 type fakeAPI struct {
 	t      *testing.T
 	server *httptest.Server
@@ -24,10 +26,17 @@ type fakeAPI struct {
 	instances map[int]*fakeInstance
 	roles     map[int]*fakeRole
 	rules     map[int]*fakeRule
+	actions   map[int]*fakeAction
 	nextID    int
 
-	// Background actions fail with this message when set.
+	// Background actions fail with this message when set; a failed creation leaves
+	// the database in error with the message as its failureMessage.
 	failActions string
+	// A new database's creation reports running for this many polls, and the database
+	// is creating meanwhile.
+	creatingPolls int
+	// The next this many polls of any action answer a gateway error.
+	actionErrors int
 	// Changing automatic growth fails with this message when set.
 	failStorage string
 
@@ -41,9 +50,17 @@ type fakeAPI struct {
 
 type fakeInstance struct {
 	ID, TierID, ImageID, Location, Copies int
-	Name, Status                          string
+	Name, Status, FailureMessage          string
 	StorageMb, AutoScaleLimitGb           int
 	AutoScale, Deleted                    bool
+	CreatedAt                             time.Time
+}
+
+// fakeAction is background work on an instance: creating it, or a change.
+type fakeAction struct {
+	InstanceID int
+	Create     bool
+	Running    int // polls left that answer running
 }
 
 type fakeRole struct {
@@ -87,6 +104,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		instances: map[int]*fakeInstance{},
 		roles:     map[int]*fakeRole{},
 		rules:     map[int]*fakeRule{},
+		actions:   map[int]*fakeAction{},
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.server.Close)
@@ -94,6 +112,31 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 }
 
 func (f *fakeAPI) id() int { f.nextID++; return f.nextID }
+
+func (f *fakeAPI) newAction(instance int, create bool, running int) int {
+	id := f.id()
+	f.actions[id] = &fakeAction{InstanceID: instance, Create: create, Running: running}
+	return id
+}
+
+// poll is an action as GET /api/actions/{id} reports it, moving it on by one poll.
+func (f *fakeAPI) poll(id int, a *fakeAction) map[string]any {
+	if a.Running > 0 {
+		a.Running--
+		return map[string]any{"id": id, "status": 0, "command": 0, "progress": 50}
+	}
+	inst := f.instances[a.InstanceID]
+	if f.failActions != "" {
+		if a.Create && inst.Status == "creating" {
+			inst.Status, inst.FailureMessage = "error", f.failActions
+		}
+		return map[string]any{"id": id, "status": 2, "command": 0, "errorMessage": f.failActions}
+	}
+	if a.Create && inst.Status == "creating" {
+		inst.Status = "active"
+	}
+	return map[string]any{"id": id, "status": 1, "command": 0, "progress": 100}
+}
 
 func (f *fakeAPI) tier(id int) map[string]any {
 	for _, t := range f.tiers {
@@ -114,8 +157,13 @@ func (f *fakeAPI) cityOf(location int) string {
 }
 
 func (f *fakeAPI) instanceJSON(i *fakeInstance) map[string]any {
+	var failure any
+	if i.FailureMessage != "" {
+		failure = i.FailureMessage
+	}
 	return map[string]any{
 		"id": i.ID, "name": i.Name, "status": i.Status, "port": 20000 + i.ID, "location": f.cityOf(i.Location),
+		"createdAt": i.CreatedAt.UTC().Format(time.RFC3339Nano), "failureMessage": failure,
 		"copies": i.Copies, "isBranch": false, "clusterId": i.ID,
 		"pricingTier":      f.tier(i.TierID),
 		"dockerImage":      map[string]any{"id": i.ImageID, "version": fakeImages[i.ImageID]},
@@ -187,11 +235,17 @@ func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
 	case route == "GET /api/instances/available-locations":
 		write(w, 200, f.locations)
 	case strings.HasPrefix(route, "GET /api/actions/"):
-		if f.failActions != "" {
-			write(w, 200, map[string]any{"id": num(2), "status": 2, "command": 0, "errorMessage": f.failActions})
+		if f.actionErrors > 0 {
+			f.actionErrors--
+			gatewayError(w, 502)
 			return
 		}
-		write(w, 200, map[string]any{"id": num(2), "status": 1, "command": 0, "progress": 100})
+		a, ok := f.actions[num(2)]
+		if !ok {
+			problem(w, 404, "Action not found")
+			return
+		}
+		write(w, 200, f.poll(num(2), a))
 	case route == "POST /api/instances":
 		f.create(w, body)
 	case len(parts) >= 3 && parts[1] == "instances":
@@ -222,11 +276,11 @@ func (f *fakeAPI) create(w http.ResponseWriter, body map[string]any) {
 		copies = int(v)
 	}
 	inst := &fakeInstance{
-		ID: f.id(), Name: body["name"].(string), Status: "active", TierID: tier["id"].(int), ImageID: image,
-		Location: int(body["location"].(float64)), Copies: copies, StorageMb: tier["storageMb"].(int),
+		ID: f.id(), Name: body["name"].(string), Status: "creating", TierID: tier["id"].(int), ImageID: image,
+		Location: int(body["location"].(float64)), Copies: copies, StorageMb: tier["storageMb"].(int), CreatedAt: time.Now(),
 	}
 	f.instances[inst.ID] = inst
-	write(w, 201, map[string]any{"instanceId": inst.ID, "actionId": f.id()})
+	write(w, 201, map[string]any{"instanceId": inst.ID, "actionId": f.newAction(inst.ID, true, f.creatingPolls)})
 }
 
 func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeInstance, rest []string, body map[string]any) {
@@ -252,7 +306,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		if included := f.tier(inst.TierID)["storageMb"].(int); inst.StorageMb < included {
 			inst.StorageMb = included
 		}
-		write(w, 202, map[string]any{"id": f.id()})
+		write(w, 202, map[string]any{"id": f.newAction(inst.ID, false, 0)})
 	case r.Method == "POST" && sub == "storage/grow":
 		size := int(body["sizeGb"].(float64))
 		if size*1024 <= inst.StorageMb {
@@ -261,7 +315,7 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		}
 		f.grows = append(f.grows, size)
 		inst.StorageMb = size * 1024
-		write(w, 202, map[string]any{"id": f.id()})
+		write(w, 202, map[string]any{"id": f.newAction(inst.ID, false, 0)})
 	case r.Method == "PATCH" && sub == "storage":
 		if f.failStorage != "" {
 			problem(w, 400, f.failStorage)

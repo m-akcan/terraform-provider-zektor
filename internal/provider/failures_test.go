@@ -1,0 +1,194 @@
+package provider
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+)
+
+// How the provider behaves when the API, the network or the user interrupts it.
+
+func simpleDatabase(f *fakeAPI, region string) string {
+	return providerBlock(f) + fmt.Sprintf(`
+resource "zektor_database" "x" {
+  name   = "xyz"
+  plan   = "AKPG-5"
+  region = %q
+}
+`, region)
+}
+
+func createdOnce(f *fakeAPI) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		if len(f.instances) != 1 {
+			return fmt.Errorf("the database was created %d times", len(f.instances))
+		}
+		return nil
+	}
+}
+
+// R1: gateway errors while waiting for a new database are not its outcome. Before,
+// the first one tainted a database that was created fine, and the next apply
+// replaced it.
+func TestCreateSurvivesTransientPollErrors(t *testing.T) {
+	f := newFakeAPI(t)
+	f.creatingPolls = 2
+	f.actionErrors = 2
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: simpleDatabase(f, "fsn1"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "status", "active"),
+					createdOnce(f),
+				),
+			},
+		},
+	})
+}
+
+// R1: when the creation's progress can't be read at all, the database is kept,
+// untainted, and the apply warns instead of failing.
+func TestCreateKeptWhenProgressUnreadable(t *testing.T) {
+	f := newFakeAPI(t)
+	f.creatingPolls = 1 << 30
+	f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.HasPrefix(r.URL.Path, "/api/actions/") {
+			problem(w, 403, "This token doesn't have the 'instances:read' scope that this request needs.")
+			return true
+		}
+		return false
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: simpleDatabase(f, "fsn1")},
+			{
+				PreConfig: f.with(func() {
+					f.intercept = nil
+					for _, i := range f.instances {
+						i.Status = "active"
+					}
+				}),
+				Config: simpleDatabase(f, "fsn1"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("zektor_database.x", plancheck.ResourceActionNoop),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "status", "active"),
+					resource.TestCheckResourceAttr("zektor_database.x", "host", "eu-edge.zektor.io"),
+					createdOnce(f),
+				),
+			},
+		},
+	})
+}
+
+// R1: Terraform stopping the wait (Ctrl-C, or the timeout) keeps the database
+// untainted; the next apply finishes setting it up.
+func TestCreateKeptWhenWaitStops(t *testing.T) {
+	defer func(d time.Duration) { actionTimeout = d }(actionTimeout)
+	actionTimeout = 300 * time.Millisecond
+
+	f := newFakeAPI(t)
+	f.creatingPolls = 1 << 30
+	config := providerBlock(f) + `
+resource "zektor_database" "x" {
+  name               = "xyz"
+  plan               = "AKPG-5"
+  region             = "fsn1"
+  storage_gb         = 20
+  auto_grow          = true
+  auto_grow_limit_gb = 40
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config:             config,
+				ExpectNonEmptyPlan: true, // storage and automatic growth wait for the database
+			},
+			{
+				PreConfig: f.with(func() {
+					for _, a := range f.actions {
+						a.Running = 0
+					}
+					for _, i := range f.instances {
+						i.Status = "active"
+					}
+				}),
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("zektor_database.x", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "storage_size_gb", "20"),
+					resource.TestCheckResourceAttr("zektor_database.x", "auto_grow", "true"),
+					createdOnce(f),
+				),
+			},
+		},
+	})
+}
+
+// R1: a database kept while its creation was still running, whose creation then
+// failed, is replaced like a tainted one: it never held data. Changing the region,
+// the natural fix, isn't refused.
+func TestFailedCreationFoundLaterIsReplaced(t *testing.T) {
+	defer func(d time.Duration) { actionTimeout = d }(actionTimeout)
+	actionTimeout = 300 * time.Millisecond
+
+	f := newFakeAPI(t)
+	f.creatingPolls = 1 << 30
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: simpleDatabase(f, "fsn1")},
+			{
+				PreConfig: f.with(func() {
+					f.creatingPolls = 0
+					for _, i := range f.instances {
+						i.Status, i.FailureMessage = "error", "No server has room in fsn1 right now."
+					}
+				}),
+				Config: simpleDatabase(f, "hel1"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("zektor_database.x", plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "region", "hel1"),
+					resource.TestCheckResourceAttr("zektor_database.x", "status", "active"),
+				),
+			},
+		},
+	})
+}
+
+// A database that ran and then went into error (a failed move, say) holds data:
+// it is never replaced.
+func TestDatabaseInErrorAfterRunningIsKept(t *testing.T) {
+	f := newFakeAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: simpleDatabase(f, "fsn1")},
+			{
+				PreConfig: f.with(func() {
+					for _, i := range f.instances {
+						i.Status = "error"
+					}
+				}),
+				Config:   simpleDatabase(f, "fsn1"),
+				PlanOnly: true,
+			},
+		},
+	})
+}

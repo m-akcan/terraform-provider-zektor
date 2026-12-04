@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -35,7 +36,8 @@ var (
 
 // How long creating, scaling or growing may take before Terraform stops waiting.
 // High availability builds three copies, and a new server where none has room.
-const actionTimeout = 45 * time.Minute
+// Tests shorten it.
+var actionTimeout = 45 * time.Minute
 
 func NewDatabaseResource() resource.Resource { return &databaseResource{} }
 
@@ -74,6 +76,9 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 		MarkdownDescription: "A managed PostgreSQL database.\n\n" +
 			"Terraform never replaces a database: `region`, `version` and `high_availability` can't be changed once it exists, " +
 			"and a plan that would change them stops with an error instead of deleting your data. " +
+			"The one exception is a database whose creation failed: it never held data, so the next apply replaces it. " +
+			"If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state " +
+			"and the next apply finishes setting it up. " +
 			"Credentials come from `zektor_role`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -221,6 +226,9 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if r.failedCreation(ctx, state, resp) {
+		return
+	}
 
 	fixed := func(attr string, planned, current string, hint string) {
 		if planned == current || current == "" {
@@ -251,6 +259,31 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	} else {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_size_gb"), state.StorageSizeGB)...)
 	}
+}
+
+// failedCreation replaces a database whose creation failed after Terraform stopped
+// waiting for it, as it would have had it seen the failure: it never held data. Only
+// a failed creation leaves a failureMessage; a database that ran and then went into
+// error (a failed move, say) holds data and is left alone, with a warning.
+func (r *databaseResource) failedCreation(ctx context.Context, state databaseModel, resp *resource.ModifyPlanResponse) bool {
+	if state.Status.ValueString() != "error" || r.client == nil {
+		return false
+	}
+	id := state.ID.ValueString()
+	inst, err := r.client.GetInstance(ctx, id)
+	if err != nil || inst.Status != "error" {
+		return false
+	}
+	if inst.FailureMessage == nil {
+		resp.Diagnostics.AddWarning("Database "+id+" is in error",
+			"Terraform can't repair it and leaves it as it is. Contact Zektor support.")
+		return false
+	}
+	resp.Diagnostics.AddWarning("Database "+id+" failed to be created",
+		failureMessage(inst)+"\n\nIt never held data, so Terraform replaces it.")
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("status"), types.StringUnknown())...)
+	resp.RequiresReplace = append(resp.RequiresReplace, path.Root("status"))
+	return true
 }
 
 func (r *databaseResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -308,13 +341,14 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	id := strconv.FormatInt(created.InstanceID, 10)
 
 	// On record before waiting: if creating fails or Terraform is stopped, the
-	// database is in the state (tainted) rather than billed and forgotten.
+	// database is in the state rather than billed and forgotten.
 	plan.ID = types.StringValue(id)
 	resp.Diagnostics.Append(resp.State.Set(ctx, withoutUnknowns(plan))...)
 
 	if err := r.client.WaitForAction(ctx, created.ActionID, "Creating database "+id); err != nil {
-		resp.Diagnostics.AddError("Creating the database failed", err.Error())
-		return
+		if !r.createdAnyway(ctx, id, err, &resp.Diagnostics) {
+			return
+		}
 	}
 
 	// The database exists and works from here on. Anything that goes wrong now is a
@@ -343,6 +377,46 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+}
+
+// createdAnyway decides what an unfinished wait for a new database means. Only a
+// creation that failed is an error, which taints the database so the next apply
+// replaces it. When the outcome is open (Terraform was stopped, or the progress
+// can't be read), the database may well be fine: it stays in the state untainted,
+// with a warning, and the next apply finishes setting it up. Should its creation
+// turn out to have failed, ModifyPlan replaces it then. True means it is active
+// and the apply can go on.
+func (r *databaseResource) createdAnyway(ctx context.Context, id string, waitErr error, diags *diag.Diagnostics) bool {
+	var failed *client.ActionFailedError
+	if errors.As(waitErr, &failed) {
+		diags.AddError("Creating the database failed", waitErr.Error())
+		return false
+	}
+	stopped := ctx.Err() != nil
+	if stopped {
+		// One last look, which the stopped wait can't give.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+	}
+	inst, err := r.client.GetInstance(ctx, id)
+	switch {
+	case err == nil && inst.Status == "error":
+		diags.AddError("Creating the database failed", "Database "+id+" is in error: "+failureMessage(inst))
+		return false
+	case err == nil && inst.Status == "active" && !stopped:
+		return true
+	}
+	diags.AddWarning("Database "+id+" isn't ready yet",
+		waitErr.Error()+"\n\nIt is kept in the state. Run terraform apply again once it is active to finish setting it up.")
+	return false
+}
+
+func failureMessage(inst *client.Instance) string {
+	if inst.FailureMessage != nil && strings.TrimSpace(*inst.FailureMessage) != "" {
+		return strings.TrimSpace(*inst.FailureMessage)
+	}
+	return "the API gave no reason"
 }
 
 func (r *databaseResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
