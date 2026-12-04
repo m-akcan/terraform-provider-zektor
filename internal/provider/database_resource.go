@@ -39,6 +39,10 @@ var (
 // Tests shorten it.
 var actionTimeout = 45 * time.Minute
 
+// How long a destroy waits for the backend's teardown before it leaves the rest to
+// the backend. Tests shorten it.
+var deleteWait = 2 * time.Minute
+
 func NewDatabaseResource() resource.Resource { return &databaseResource{} }
 
 type databaseResource struct{ client *client.Client }
@@ -76,9 +80,10 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 		MarkdownDescription: "A managed PostgreSQL database.\n\n" +
 			"Terraform never replaces a database: `region`, `version` and `high_availability` can't be changed once it exists, " +
 			"and a plan that would change them stops with an error instead of deleting your data. " +
-			"The one exception is a database whose creation failed: it never held data, so the next apply replaces it. " +
+			"A database whose creation failed stays in the state in status `error`, with a warning; delete it with `terraform destroy`. " +
 			"If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state " +
 			"and the next apply finishes setting it up. " +
+			"Destroying waits up to 2 minutes for the database to be torn down; a longer teardown finishes in the background. " +
 			"Credentials come from `zektor_role`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -226,8 +231,9 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if r.failedCreation(ctx, state, resp) {
-		return
+	if state.Status.ValueString() == "error" {
+		resp.Diagnostics.AddWarning("Database "+state.ID.ValueString()+" is in error",
+			"Terraform leaves it as it is. Check it in the dashboard; if it isn't wanted, delete it with terraform destroy.")
 	}
 
 	fixed := func(attr string, planned, current string, hint string) {
@@ -261,33 +267,6 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	} else {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_size_gb"), state.StorageSizeGB)...)
 	}
-}
-
-// failedCreation replaces a database whose creation failed after Terraform stopped
-// waiting for it, as it would have had it seen the failure: it never held data. Only
-// a failed creation leaves a failureMessage; a database that ran and then went into
-// error (a failed move, say) holds data and is left alone, with a warning.
-func (r *databaseResource) failedCreation(ctx context.Context, state databaseModel, resp *resource.ModifyPlanResponse) bool {
-	// A host is known once the database was active: then it may hold data, whatever
-	// the API says about its creation.
-	if state.Status.ValueString() != "error" || !state.Host.IsNull() || r.client == nil {
-		return false
-	}
-	id := state.ID.ValueString()
-	inst, err := r.client.GetInstance(ctx, id)
-	if err != nil || inst.Status != "error" {
-		return false
-	}
-	if inst.FailureMessage == nil {
-		resp.Diagnostics.AddWarning("Database "+id+" is in error",
-			"Terraform can't repair it and leaves it as it is. Contact Zektor support.")
-		return false
-	}
-	resp.Diagnostics.AddWarning("Database "+id+" failed to be created",
-		failureMessage(inst)+"\n\nIt never held data, so Terraform replaces it.")
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("status"), types.StringUnknown())...)
-	resp.RequiresReplace = append(resp.RequiresReplace, path.Root("status"))
-	return true
 }
 
 func (r *databaseResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -337,18 +316,10 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 		body.Copies = &copies
 	}
 
-	started := time.Now()
 	created, err := r.client.CreateInstance(ctx, body)
-	var lost *client.Instance
 	if err != nil {
-		if client.AnswerLost(err) {
-			lost = r.findCreated(ctx, body.Name, started)
-		}
-		if lost == nil {
-			resp.Diagnostics.AddError("Couldn't create the database", err.Error()+r.mayExist(err, body.Name))
-			return
-		}
-		created = &client.CreateInstanceResponse{InstanceID: lost.ID}
+		resp.Diagnostics.AddError("Couldn't create the database", err.Error()+mayExist(err, body.Name))
+		return
 	}
 	id := strconv.FormatInt(created.InstanceID, 10)
 
@@ -357,11 +328,7 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	plan.ID = types.StringValue(id)
 	resp.Diagnostics.Append(resp.State.Set(ctx, withoutUnknowns(plan))...)
 
-	wait := func() error { return r.client.WaitForAction(ctx, created.ActionID, "Creating database "+id) }
-	if lost != nil {
-		wait = func() error { return r.waitCreated(ctx, id) }
-	}
-	if err := wait(); err != nil {
+	if err := r.client.WaitForAction(ctx, created.ActionID, "Creating database "+id); err != nil {
 		if !r.createdAnyway(ctx, id, err, &resp.Diagnostics) {
 			return
 		}
@@ -395,19 +362,12 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
-// createdAnyway decides what an unfinished wait for a new database means. Only a
-// creation that failed is an error, which taints the database so the next apply
-// replaces it. When the outcome is open (Terraform was stopped, or the progress
-// can't be read), the database may well be fine: it stays in the state untainted,
-// with a warning, and the next apply finishes setting it up. Should its creation
-// turn out to have failed, ModifyPlan replaces it then. True means it is active
-// and the apply can go on.
+// createdAnyway decides what a new database whose wait didn't succeed means. It is
+// never an error: that would taint the database and the next apply would delete
+// it, and Terraform never deletes a database by itself. Active (when Terraform is
+// still running) means the apply goes on, whatever the action said. Otherwise it
+// stays in the state with a warning: still being created, or in error.
 func (r *databaseResource) createdAnyway(ctx context.Context, id string, waitErr error, diags *diag.Diagnostics) bool {
-	var failed *client.ActionFailedError
-	if errors.As(waitErr, &failed) {
-		diags.AddError("Creating the database failed", waitErr.Error())
-		return false
-	}
 	stopped := ctx.Err() != nil
 	if stopped {
 		// One last look, which the stopped wait can't give.
@@ -416,21 +376,21 @@ func (r *databaseResource) createdAnyway(ctx context.Context, id string, waitErr
 		defer cancel()
 	}
 	inst, err := r.client.GetInstance(ctx, id)
-	switch {
-	case err == nil && inst.Status == "error":
-		diags.AddError("Creating the database failed", "Database "+id+" is in error: "+failureMessage(inst))
-		return false
-	case err == nil && inst.Status == "active" && !stopped:
+	if err == nil && inst.Status == "active" && !stopped {
 		return true
 	}
-	diags.AddWarning("Database "+id+" isn't ready yet",
-		waitErr.Error()+"\n\nIt is kept in the state. Run terraform apply again once it is active to finish setting it up.")
+	why := waitErr.Error()
+	if err == nil && inst.Status == "error" {
+		why = "Database " + id + " is in error: " + failureMessage(inst)
+	}
+	diags.AddWarning("Database "+id+" isn't ready", why+"\n\nIt is kept in the state. Once it is active, run terraform apply "+
+		"again to finish setting it up. If it isn't wanted, delete it with terraform destroy.")
 	return false
 }
 
-// mayExist is what the error about a create whose answer was lost adds: the
+// mayExist is what the error about a create without a clear answer adds: the
 // database may exist anyway.
-func (r *databaseResource) mayExist(err error, name string) string {
+func mayExist(err error, name string) string {
 	if !client.AnswerLost(err) {
 		return ""
 	}
@@ -438,59 +398,17 @@ func (r *databaseResource) mayExist(err error, name string) string {
 		"If it is there, import it with terraform import <resource address> <its id>, or delete it.", name)
 }
 
-// findCreated is the database a create whose answer was lost made: the only one
-// with that name, creating or active, created since started (with a few minutes for
-// clocks apart), or nil.
-func (r *databaseResource) findCreated(ctx context.Context, name string, started time.Time) *client.Instance {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-	defer cancel()
-	var list []client.Instance
-	if err := r.client.Retry(ctx, func() (err error) {
-		list, err = r.client.ListInstances(ctx)
-		return err
-	}); err != nil {
+// doneAnyway is waitErr, unless the action reported failure while the database is
+// active and has what was asked: then the change was made after all.
+func (r *databaseResource) doneAnyway(ctx context.Context, id string, waitErr error, has func(*client.Instance) bool) error {
+	var failed *client.ActionFailedError
+	if !errors.As(waitErr, &failed) {
+		return waitErr
+	}
+	if inst, err := r.client.GetInstance(ctx, id); err == nil && inst.Status == "active" && has(inst) {
 		return nil
 	}
-	var found *client.Instance
-	for i := range list {
-		created, ok := list[i].Created()
-		if list[i].Name != name || list[i].IsBranch || !isPostgres(list[i].PricingTier) || !ok || created.Before(started.Add(-5*time.Minute)) ||
-			(list[i].Status != "creating" && list[i].Status != "active") {
-			continue
-		}
-		if found != nil {
-			return nil // two: can't tell which
-		}
-		found = &list[i]
-	}
-	return found
-}
-
-// waitCreated waits for a database whose creation can't be followed by its action,
-// as WaitForAction would: nil once it is active, *client.ActionFailedError in error.
-func (r *databaseResource) waitCreated(ctx context.Context, id string) error {
-	what := "Creating database " + id
-	for {
-		var inst *client.Instance
-		err := r.client.Retry(ctx, func() (err error) {
-			inst, err = r.client.GetInstance(ctx, id)
-			return err
-		})
-		switch {
-		case ctx.Err() != nil:
-			return fmt.Errorf("%s is still running: %w. Check it in the dashboard", what, ctx.Err())
-		case err != nil:
-			return fmt.Errorf("%s was accepted, but its progress couldn't be read: %w", what, err)
-		case inst.Status == "active":
-			return nil
-		case inst.Status == "error":
-			return &client.ActionFailedError{What: what, Reason: failureMessage(inst)}
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(r.client.PollInterval):
-		}
-	}
+	return waitErr
 }
 
 func failureMessage(inst *client.Instance) string {
@@ -573,7 +491,8 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 				resp.Diagnostics.AddError("Couldn't change the plan", err.Error())
 				return
 			}
-			if err := r.client.WaitForAction(ctx, actionID, "Moving database "+id+" to "+target.Name); err != nil {
+			err = r.client.WaitForAction(ctx, actionID, "Moving database "+id+" to "+target.Name)
+			if err = r.doneAnyway(ctx, id, err, func(i *client.Instance) bool { return i.PricingTier.ID == target.ID }); err != nil {
 				resp.Diagnostics.AddError("Changing the plan failed", err.Error())
 				return
 			}
@@ -630,26 +549,53 @@ func (r *databaseResource) Delete(ctx context.Context, req resource.DeleteReques
 		return
 	}
 	id := state.ID.ValueString()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, deleteWait)
 	defer cancel()
+	get := func() (inst *client.Instance, err error) {
+		err = r.client.Retry(ctx, func() error { inst, err = r.client.GetInstance(ctx, id); return err })
+		return inst, err
+	}
 
-	// The backend marks a database deleting before it answers DELETE and tears it down
-	// in the background, which takes minutes. One already deleting is done, and
-	// sending DELETE again would only start a second teardown.
-	var inst *client.Instance
-	err := r.client.Retry(ctx, func() (err error) {
-		inst, err = r.client.GetInstance(ctx, id)
-		return err
-	})
-	if client.IsNotFound(err) || (err == nil && inst.Status == "deleting") {
+	// The backend marks a database deleting before it answers DELETE, and tears it
+	// down in the background, which takes minutes. One already deleting gets no second
+	// DELETE, which would start a second teardown.
+	inst, err := get()
+	if client.IsNotFound(err) {
 		return
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Couldn't delete database "+id, err.Error())
 		return
 	}
-	if err := r.client.DeleteInstance(ctx, id); err != nil && !client.IsNotFound(err) {
-		resp.Diagnostics.AddError("Couldn't delete database "+id, err.Error())
+	if inst.Status != "deleting" {
+		if err := r.client.DeleteInstance(ctx, id); client.IsNotFound(err) {
+			return
+		} else if err != nil {
+			resp.Diagnostics.AddError("Couldn't delete database "+id, err.Error())
+			return
+		}
+	}
+	for {
+		inst, err := get()
+		switch {
+		case client.IsNotFound(err):
+			return
+		case ctx.Err() != nil:
+			resp.Diagnostics.AddWarning("Database "+id+" is still being deleted",
+				"The API accepted the deletion and finishes the teardown in the background. Terraform no longer tracks it.")
+			return
+		case err != nil:
+			resp.Diagnostics.AddError("Couldn't confirm database "+id+" is deleted", err.Error())
+			return
+		case inst.Status == "error":
+			resp.Diagnostics.AddError("Deleting database "+id+" failed",
+				"It is in error and stays in the state. Check it in the dashboard, then run terraform destroy again.")
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(r.client.PollInterval):
+		}
 	}
 }
 
@@ -670,7 +616,8 @@ func (r *databaseResource) applyStorage(ctx context.Context, id string, plan, st
 				diags.AddAttributeError(path.Root("storage_gb"), "Couldn't grow the storage", err.Error())
 				return diags
 			}
-			if err := r.client.WaitForAction(ctx, actionID, fmt.Sprintf("Growing database %s to %d GB", id, want)); err != nil {
+			err = r.client.WaitForAction(ctx, actionID, fmt.Sprintf("Growing database %s to %d GB", id, want))
+			if err = r.doneAnyway(ctx, id, err, func(i *client.Instance) bool { return sizeGB(i) >= want }); err != nil {
 				diags.AddAttributeError(path.Root("storage_gb"), "Growing the storage failed", err.Error())
 				return diags
 			}
@@ -694,8 +641,7 @@ func (r *databaseResource) applyStorage(ctx context.Context, id string, plan, st
 	return diags
 }
 
-// read fills the model from the API, and reports false when the database is gone or
-// being deleted, which can't be stopped.
+// read fills the model from the API, and reports false when the database is gone.
 // storage_gb is what the configuration asked for and is left alone; storage_size_gb
 // is what the database has.
 func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations []client.Location) (bool, diag.Diagnostics) {
@@ -703,7 +649,7 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 	id := m.ID.ValueString()
 
 	inst, err := r.client.GetInstance(ctx, id)
-	if client.IsNotFound(err) || (err == nil && inst.Status == "deleting") {
+	if client.IsNotFound(err) {
 		return false, diags
 	}
 	if err != nil {
@@ -714,18 +660,21 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		diags.AddError("Not a database", fmt.Sprintf("Instance %s runs %s, not PostgreSQL.", id, inst.PricingTier.Product))
 		return true, diags
 	}
-	if _, known := regionByCity[strings.ToLower(inst.Location)]; locations == nil && !known {
-		// The list asks the hosting provider, so only a city not known here needs it.
-		// Without it the city still maps to something.
-		locations, _ = r.client.ListLocations(ctx)
-	}
 
 	m.Name = types.StringValue(inst.Name)
 	// The plan stays as written while it names the same plan (akpg-10 for AKPG-10).
 	if m.Plan.IsNull() || m.Plan.IsUnknown() || !strings.EqualFold(m.Plan.ValueString(), inst.PricingTier.Name) {
 		m.Plan = types.StringValue(inst.PricingTier.Name)
 	}
-	m.Region = types.StringValue(regionOf(inst.Location, locations))
+	// Without a location the region stays as it was.
+	if inst.Location != "" {
+		if _, known := regionByCity[strings.ToLower(inst.Location)]; locations == nil && !known {
+			// The list asks the hosting provider, so only a city not known here needs it.
+			// Without it the city still maps to something.
+			locations, _ = r.client.ListLocations(ctx)
+		}
+		m.Region = types.StringValue(regionOf(inst.Location, locations))
+	}
 	m.HighAvailability = types.BoolValue(inst.Copies > 1)
 	m.Status = types.StringValue(inst.Status)
 	m.StorageSizeGB = types.Int64Value(sizeGB(inst))

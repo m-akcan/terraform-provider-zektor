@@ -68,28 +68,29 @@ func IsTransient(err error) bool {
 	return errors.As(err, &urlErr)
 }
 
-// AnswerLost reports whether a request may have been carried out although its
-// answer never arrived: the connection failed or was given up, or a gateway in front
-// of the API answered for it.
+// AnswerLost reports whether a request may have been carried out although no
+// answer says so: the connection failed or was given up, or the API or a gateway in
+// front of it failed. A rate limit is an answer: nothing was done.
 func AnswerLost(err error) bool {
 	var apiErr *Error
-	if errors.As(err, &apiErr) {
-		return apiErr.Status == 502 || apiErr.Status == 504 || (apiErr.Status >= 520 && apiErr.Status <= 530)
-	}
-	var urlErr *url.Error
-	return errors.As(err, &urlErr)
+	return IsTransient(err) && !(errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests)
 }
 
-// maxBackoff is the longest Retry waits between two tries.
-const maxBackoff = time.Minute
+// maxBackoff is the longest Retry waits between two tries, and maxTries how often
+// it tries: with the default poll interval, about four minutes of trouble.
+const (
+	maxBackoff = time.Minute
+	maxTries   = 8
+)
 
-// Retry calls fn until it succeeds, fails in a way another try won't change, or ctx
-// ends, waiting twice as long after each transient failure.
+// Retry calls fn until it succeeds, fails in a way another try won't change, ctx
+// ends, or it has tried maxTries times, waiting twice as long after each transient
+// failure.
 func (c *Client) Retry(ctx context.Context, fn func() error) error {
 	wait := c.PollInterval
-	for {
+	for try := 1; ; try++ {
 		err := fn()
-		if err == nil || !IsTransient(err) || ctx.Err() != nil {
+		if err == nil || !IsTransient(err) || ctx.Err() != nil || try == maxTries {
 			return err
 		}
 		select {
@@ -116,7 +117,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		}
 	}
 
-	for {
+	for try := 1; ; try++ {
 		req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewReader(payload))
 		if err != nil {
 			return err
@@ -137,13 +138,14 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		data, err := io.ReadAll(res.Body)
 		res.Body.Close()
 		if err != nil {
-			return err
+			// Cut off or timed out midway: as transient as no answer at all.
+			return fmt.Errorf("the Zektor API's answer broke off: %w", &url.Error{Op: method, URL: c.BaseURL + path, Err: err})
 		}
 
 		// Rate limits: wait out a short Retry-After, otherwise say how long it is.
 		if res.StatusCode == http.StatusTooManyRequests {
 			wait := retryAfter(res.Header.Get("Retry-After"))
-			if wait > 0 && wait <= c.MaxRetryWait {
+			if wait > 0 && wait <= c.MaxRetryWait && try < maxTries {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -201,8 +203,9 @@ func describe(res *http.Response, data []byte) string {
 		}
 	case http.StatusNotFound:
 		if msg == "" || regexp.MustCompile(`(?i)^not found\.?$`).MatchString(msg) {
-			// A pinned token's refusal is problem+json, like every refusal of a token. A
-			// feature that is off, or a route this API doesn't have, answers otherwise.
+			// Problem+json is a token's refusal: pinned to another instance, or a route
+			// the API doesn't have. A feature that is off answers plain JSON. A row that
+			// doesn't exist names itself ("Instance not found") and isn't answered here.
 			if strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "problem+json") {
 				return "Not found on this account. If the token is pinned to one instance, it can reach only that instance."
 			}
@@ -315,17 +318,6 @@ type Instance struct {
 	AutoScalingLimitGb int64        `json:"autoScalingLimitGb"`
 	StorageGrowable    bool         `json:"storageGrowable"`
 	StorageMaxGb       int64        `json:"storageMaxGb"`
-	CreatedAt          string       `json:"createdAt"`
-}
-
-// Created is when the instance was created; false when the API didn't say.
-func (i *Instance) Created() (time.Time, bool) {
-	if t, err := time.Parse(time.RFC3339Nano, i.CreatedAt); err == nil {
-		return t, true
-	}
-	// Without a zone it is UTC.
-	t, err := time.Parse("2006-01-02T15:04:05.999999999", i.CreatedAt)
-	return t, err == nil
 }
 
 type CreateInstanceRequest struct {
@@ -347,12 +339,6 @@ type Connection struct {
 	Port         int64  `json:"port"`
 	PooledPort   *int64 `json:"pooledPort"`
 	ReadOnlyPort *int64 `json:"readOnlyPort"`
-}
-
-// ListInstances is the account's databases and caches, without those in error.
-func (c *Client) ListInstances(ctx context.Context) ([]Instance, error) {
-	var out []Instance
-	return out, c.do(ctx, http.MethodGet, "/api/instances", nil, &out)
 }
 
 func (c *Client) GetInstance(ctx context.Context, id string) (*Instance, error) {

@@ -424,18 +424,12 @@ func TestValidation(t *testing.T) {
 	}
 }
 
-// A database whose creation fails stays in the state, tainted, so it is deleted
-// rather than left running and billed.
+// A database whose creation fails stays in the state, untainted and in error, with
+// a warning: Terraform never deletes a database by itself. Destroying it works.
 func TestFailedCreateIsKept(t *testing.T) {
 	f := newFakeAPI(t)
 	f.failActions = "No server has room in fsn1 right now."
-	config := providerBlock(f) + `
-resource "zektor_database" "x" {
-  name   = "xyz"
-  plan   = "AKPG-5"
-  region = "fsn1"
-}
-`
+	config := simpleDatabase(f, "fsn1")
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
 		CheckDestroy: func(*terraform.State) error {
@@ -445,16 +439,12 @@ resource "zektor_database" "x" {
 			return nil
 		},
 		Steps: []resource.TestStep{
-			{Config: config, ExpectError: regexp.MustCompile(`(?s)Creating the database failed.*No server has room in fsn1`)},
-			// The natural fix, another region, replaces the failed database rather than being refused.
+			{Config: config},
 			{
-				PreConfig: f.with(func() { f.failActions = "" }),
-				Config:    strings.Replace(config, `"fsn1"`, `"hel1"`, 1),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction("zektor_database.x", plancheck.ResourceActionDestroyBeforeCreate),
-				}},
-				Check: resource.TestCheckResourceAttr("zektor_database.x", "region", "hel1"),
+				RefreshState: true,
+				Check:        resource.TestCheckResourceAttr("zektor_database.x", "status", "error"),
 			},
+			{Config: config, PlanOnly: true},
 		},
 	})
 }

@@ -36,7 +36,7 @@ func TestErrorMessages(t *testing.T) {
 		{"missing scope", 403, "", "", "Settings → Access tokens"},
 		{"pinned token", 404, "application/problem+json", `{"title":"Not Found","status":404,"detail":"Not found.","message":"Not found.","error":"Not found."}`, "If the token is pinned"},
 		{"feature off", 404, "application/json; charset=utf-8", `{"error":"Not found.","message":"Not found."}`, "isn't available"},
-		{"no such route", 404, "", "", "isn't available"},
+		{"no such route", 404, "application/problem+json", `{"title":"Not Found","status":404,"detail":"Not found.","message":"Not found.","error":"Not found."}`, "Not found on this account"},
 		{"problem not found", 404, "application/problem+json", `{"title":"Not Found","status":404,"detail":"Instance not found","traceId":"00-1"}`, "Instance not found"},
 		{"empty", 500, "", "", "The request failed (HTTP 500)."},
 	}
@@ -168,12 +168,21 @@ func TestWaitTellsFailureFromUnknown(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":403,"detail":"This token doesn't have the 'instances:read' scope."}`))
 	})
 	var failed *ActionFailedError
+	var calls atomic.Int32
+	counted := cl.HTTP.Transport
+	if counted == nil {
+		counted = http.DefaultTransport
+	}
+	cl.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return counted.RoundTrip(r)
+	})
 	if err := cl.WaitForAction(context.Background(), 2, "Creating"); !errors.As(err, &failed) {
 		t.Fatalf("a reported failure: got %v", err)
 	}
 	err := cl.WaitForAction(context.Background(), 1, "Creating")
-	if err == nil || errors.As(err, &failed) || !strings.Contains(err.Error(), "couldn't be read") {
-		t.Fatalf("an unreadable action: got %v", err)
+	if err == nil || errors.As(err, &failed) || !strings.Contains(err.Error(), "couldn't be read") || calls.Load() != 2 {
+		t.Fatalf("an unreadable action, asked once: got %v after %d calls", err, calls.Load())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -197,6 +206,41 @@ func TestWaitRetriesHungPoll(t *testing.T) {
 	})
 	cl.HTTP.Timeout = 50 * time.Millisecond
 	if err := cl.WaitForAction(context.Background(), 1, "Creating"); err != nil || polls.Load() != 2 {
+		t.Fatalf("got %v after %d polls", err, polls.Load())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// An answer cut off midway is transient like no answer at all.
+func TestWaitRetriesBrokenBody(t *testing.T) {
+	var polls atomic.Int32
+	cl := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		if polls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write([]byte(`{"id":1,`))
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"status":1}`))
+	})
+	if err := cl.WaitForAction(context.Background(), 1, "Creating"); err != nil || polls.Load() != 2 {
+		t.Fatalf("got %v after %d polls", err, polls.Load())
+	}
+}
+
+// Transient errors are tried a bounded number of times, then reported.
+func TestRetryGivesUp(t *testing.T) {
+	var polls atomic.Int32
+	cl := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		polls.Add(1)
+		w.WriteHeader(502)
+	})
+	err := cl.WaitForAction(context.Background(), 1, "Creating")
+	if err == nil || !strings.Contains(err.Error(), "couldn't be read") || polls.Load() != maxTries {
 		t.Fatalf("got %v after %d polls", err, polls.Load())
 	}
 }

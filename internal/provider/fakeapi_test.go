@@ -40,9 +40,12 @@ type fakeAPI struct {
 	// Creating a database drops the connection before answering, as a network
 	// failure after the backend accepted it would.
 	loseCreateAnswer bool
-	// A deleted database answers as deleting to this many requests before it is gone.
-	// Like the backend's teardown, which takes minutes, it outlasts a test by default.
+	// A deleted database answers as deleting to this many requests before it is gone,
+	// or in error when teardownFails.
 	teardownRequests int
+	teardownFails    bool
+	// Databases report no location.
+	blankLocation bool
 	// Changing automatic growth fails with this message when set.
 	failStorage string
 
@@ -115,7 +118,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		rules:     map[int]*fakeRule{},
 		actions:   map[int]*fakeAction{},
 
-		teardownRequests: 1 << 30,
+		teardownRequests: 1,
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.server.Close)
@@ -168,12 +171,16 @@ func (f *fakeAPI) cityOf(location int) string {
 }
 
 func (f *fakeAPI) instanceJSON(i *fakeInstance) map[string]any {
+	location := f.cityOf(i.Location)
+	if f.blankLocation {
+		location = ""
+	}
 	var failure any
 	if i.FailureMessage != "" {
 		failure = i.FailureMessage
 	}
 	return map[string]any{
-		"id": i.ID, "name": i.Name, "status": i.Status, "port": 20000 + i.ID, "location": f.cityOf(i.Location),
+		"id": i.ID, "name": i.Name, "status": i.Status, "port": 20000 + i.ID, "location": location,
 		"createdAt": i.CreatedAt.UTC().Format(time.RFC3339Nano), "failureMessage": failure,
 		"copies": i.Copies, "isBranch": false, "clusterId": i.ID,
 		"pricingTier":      f.tier(i.TierID),
@@ -258,21 +265,14 @@ func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(w, 200, f.poll(num(2), a))
-	case route == "GET /api/instances":
-		// Like the backend, the list leaves out databases in error.
-		list := []any{}
-		for _, i := range f.instances {
-			if !i.Deleted && i.Status != "error" {
-				list = append(list, f.instanceJSON(i))
-			}
-		}
-		write(w, 200, list)
 	case route == "POST /api/instances":
 		f.create(w, body)
 	case len(parts) >= 3 && parts[1] == "instances":
 		inst, ok := f.instances[num(2)]
 		if ok && inst.Status == "deleting" {
-			if inst.Teardown--; inst.Teardown < 0 {
+			if inst.Teardown--; inst.Teardown < 0 && f.teardownFails {
+				inst.Status = "error"
+			} else if inst.Teardown < 0 {
 				inst.Deleted = true
 			}
 		}

@@ -147,42 +147,10 @@ resource "zektor_database" "x" {
 	})
 }
 
-// R1: a database kept while its creation was still running, whose creation then
-// failed, is replaced like a tainted one: it never held data. Changing the region,
-// the natural fix, isn't refused.
-func TestFailedCreationFoundLaterIsReplaced(t *testing.T) {
-	defer func(d time.Duration) { actionTimeout = d }(actionTimeout)
-	actionTimeout = time.Second
-
-	f := newFakeAPI(t)
-	f.creatingPolls = 1 << 30
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: factories,
-		Steps: []resource.TestStep{
-			{Config: simpleDatabase(f, "fsn1")},
-			{
-				PreConfig: f.with(func() {
-					f.creatingPolls = 0
-					for _, i := range f.instances {
-						i.Status, i.FailureMessage = "error", "No server has room in fsn1 right now."
-					}
-				}),
-				Config: simpleDatabase(f, "hel1"),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction("zektor_database.x", plancheck.ResourceActionDestroyBeforeCreate),
-				}},
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("zektor_database.x", "region", "hel1"),
-					resource.TestCheckResourceAttr("zektor_database.x", "status", "active"),
-				),
-			},
-		},
-	})
-}
-
-// A database that ran and then went into error (a failed move, say) holds data:
-// it is never replaced.
-func TestDatabaseInErrorAfterRunningIsKept(t *testing.T) {
+// A database in error is never replaced, whatever led there: a creation that
+// failed after Terraform stopped waiting, or a failed move of one that ran. The plan
+// only warns.
+func TestDatabaseInErrorIsNotReplaced(t *testing.T) {
 	f := newFakeAPI(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
@@ -197,7 +165,6 @@ func TestDatabaseInErrorAfterRunningIsKept(t *testing.T) {
 				Config:   simpleDatabase(f, "fsn1"),
 				PlanOnly: true,
 			},
-			// Even when a failed creation is on record for it.
 			{
 				PreConfig: f.with(func() {
 					for _, i := range f.instances {
@@ -207,6 +174,65 @@ func TestDatabaseInErrorAfterRunningIsKept(t *testing.T) {
 				Config:   simpleDatabase(f, "fsn1"),
 				PlanOnly: true,
 			},
+		},
+	})
+}
+
+// An action that reports failure while the database is active and has what was
+// asked (a creation, a grow) was done after all: the apply succeeds.
+func TestActionFailedButDatabaseActive(t *testing.T) {
+	f := newFakeAPI(t)
+	f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != "GET" || !strings.HasPrefix(r.URL.Path, "/api/actions/") {
+			return false
+		}
+		for _, i := range f.instances {
+			i.Status = "active"
+		}
+		write(w, 200, map[string]any{"id": 1, "status": 2, "errorMessage": "The step timed out."})
+		return true
+	}
+	config := func(storage int) string {
+		return providerBlock(f) + fmt.Sprintf(`
+resource "zektor_database" "x" {
+  name       = "xyz"
+  plan       = "AKPG-5"
+  region     = "fsn1"
+  storage_gb = %d
+}
+`, storage)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: config(5),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("zektor_database.x", "status", "active"),
+					createdOnce(f),
+				),
+			},
+			{
+				Config: config(20),
+				Check:  resource.TestCheckResourceAttr("zektor_database.x", "storage_size_gb", "20"),
+			},
+		},
+	})
+}
+
+// A location the API leaves empty keeps the region as it was.
+func TestEmptyLocationKeepsRegion(t *testing.T) {
+	f := newFakeAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: simpleDatabase(f, "hel1")},
+			{
+				PreConfig:    f.with(func() { f.blankLocation = true }),
+				RefreshState: true,
+				Check:        resource.TestCheckResourceAttr("zektor_database.x", "region", "hel1"),
+			},
+			{Config: simpleDatabase(f, "hel1"), PlanOnly: true},
 		},
 	})
 }
@@ -303,10 +329,9 @@ resource "zektor_database" "x" {
 	})
 }
 
-// R4: the backend marks a database deleting at once and tears it down in the
-// background, which takes minutes. Destroying it doesn't wait for that, and a
-// gateway error on the way is tried again rather than failing the destroy.
-func TestDestroyLeavesTeardownToTheBackend(t *testing.T) {
+// R4: destroying waits for the backend's teardown, trying a gateway error on the
+// way again, and is done once the database is gone.
+func TestDestroyWaitsUntilGone(t *testing.T) {
 	f := newFakeAPI(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
@@ -330,6 +355,11 @@ func TestDestroyLeavesTeardownToTheBackend(t *testing.T) {
 				}),
 				Config: providerBlock(f),
 				Check: func(*terraform.State) error {
+					for _, i := range f.instances {
+						if !i.Deleted {
+							return fmt.Errorf("database %d is %s", i.ID, i.Status)
+						}
+					}
 					if f.deletes != 1 {
 						return fmt.Errorf("DELETE sent %d times", f.deletes)
 					}
@@ -340,10 +370,14 @@ func TestDestroyLeavesTeardownToTheBackend(t *testing.T) {
 	})
 }
 
-// R4: a database already being deleted (by an earlier destroy, or in the dashboard)
-// is gone for Terraform: refreshing drops it, and destroying sends no second DELETE.
-func TestDatabaseBeingDeletedIsGone(t *testing.T) {
+// R4: a teardown that outlasts the wait is left to the backend: the database leaves
+// the state with a warning. One already being deleted gets no second DELETE.
+func TestDestroyLeavesLongTeardownToTheBackend(t *testing.T) {
+	defer func(d time.Duration) { deleteWait = d }(deleteWait)
+	deleteWait = 300 * time.Millisecond
+
 	f := newFakeAPI(t)
+	f.teardownRequests = 1 << 30
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
 		Steps: []resource.TestStep{
@@ -358,6 +392,43 @@ func TestDatabaseBeingDeletedIsGone(t *testing.T) {
 				Check: func(*terraform.State) error {
 					if f.deletes != 0 {
 						return fmt.Errorf("DELETE sent %d times for a database already being deleted", f.deletes)
+					}
+					return nil
+				},
+			},
+			{Config: simpleDatabase(f, "fsn1")},
+			{
+				Config: providerBlock(f),
+				Check: func(*terraform.State) error {
+					if f.deletes != 1 {
+						return fmt.Errorf("DELETE sent %d times", f.deletes)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// R4: a teardown that fails leaves the database in error: the destroy fails and the
+// database stays in the state, to be destroyed again.
+func TestDestroyFailsWhenTeardownFails(t *testing.T) {
+	f := newFakeAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: simpleDatabase(f, "fsn1")},
+			{
+				PreConfig:   f.with(func() { f.teardownFails = true }),
+				Config:      providerBlock(f),
+				ExpectError: regexp.MustCompile(`Deleting database \d+ failed`),
+			},
+			{
+				PreConfig: f.with(func() { f.teardownFails = false }),
+				Config:    providerBlock(f),
+				Check: func(*terraform.State) error {
+					if f.deletes != 2 {
+						return fmt.Errorf("DELETE sent %d times", f.deletes)
 					}
 					return nil
 				},
@@ -409,36 +480,11 @@ resource "zektor_database" "x" {
 }
 
 // R6: the answer to creating a database is lost after the backend accepted it. The
-// database exists and is billed, so it is found by its name and taken into the state.
-func TestCreateAdoptsDatabaseWhenAnswerLost(t *testing.T) {
+// error says it may exist and how to import it; Terraform doesn't guess which
+// database is the one.
+func TestCreateAnswerLost(t *testing.T) {
 	f := newFakeAPI(t)
 	f.loseCreateAnswer = true
-	f.creatingPolls = 2
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: factories,
-		Steps: []resource.TestStep{
-			{
-				Config: simpleDatabase(f, "fsn1"),
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("zektor_database.x", "status", "active"),
-					resource.TestCheckResourceAttr("zektor_database.x", "host", "eu-edge.zektor.io"),
-					createdOnce(f),
-				),
-			},
-		},
-	})
-}
-
-// R6: when no database by that name turns up, the error says one may exist anyway
-// and how to import it.
-func TestCreateAnswerLostAndNothingFound(t *testing.T) {
-	f := newFakeAPI(t)
-	f.intercept = func(_ http.ResponseWriter, r *http.Request) bool {
-		if r.Method == "POST" && r.URL.Path == "/api/instances" {
-			panic(http.ErrAbortHandler)
-		}
-		return false
-	}
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
 		Steps: []resource.TestStep{
