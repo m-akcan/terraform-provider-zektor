@@ -34,7 +34,9 @@ func TestErrorMessages(t *testing.T) {
 		{"proxy page", 502, "text/html", "<html>Bad gateway</html>", "not responding right now (HTTP 502)"},
 		{"bad token", 401, "", "", "token was rejected"},
 		{"missing scope", 403, "", "", "Settings → Access tokens"},
-		{"bare not found", 404, "text/plain", "Not found", "If the token is pinned"},
+		{"pinned token", 404, "application/problem+json", `{"title":"Not Found","status":404,"detail":"Not found.","message":"Not found.","error":"Not found."}`, "If the token is pinned"},
+		{"feature off", 404, "application/json; charset=utf-8", `{"error":"Not found.","message":"Not found."}`, "isn't available"},
+		{"no such route", 404, "", "", "isn't available"},
 		{"problem not found", 404, "application/problem+json", `{"title":"Not Found","status":404,"detail":"Instance not found","traceId":"00-1"}`, "Instance not found"},
 		{"empty", 500, "", "", "The request failed (HTTP 500)."},
 	}

@@ -203,7 +203,12 @@ func describe(res *http.Response, data []byte) string {
 		}
 	case http.StatusNotFound:
 		if msg == "" || regexp.MustCompile(`(?i)^not found\.?$`).MatchString(msg) {
-			return "Not found on this account. If the token is pinned to one instance, it can reach only that instance."
+			// A pinned token's refusal is problem+json, like every refusal of a token. A
+			// feature that is off, or a route this API doesn't have, answers otherwise.
+			if strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "problem+json") {
+				return "Not found on this account. If the token is pinned to one instance, it can reach only that instance."
+			}
+			return "Not found: this isn't available on the Zektor API right now."
 		}
 	}
 	if msg == "" {

@@ -193,7 +193,8 @@ func (r *ipRuleResource) Read(ctx context.Context, req resource.ReadRequest, res
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
 
-// Update is never called: every argument replaces the rule.
+// Update only records the same range written another way (203.0.113.7 for
+// 203.0.113.7/32): every other change replaces the rule.
 func (r *ipRuleResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan ipRuleModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
