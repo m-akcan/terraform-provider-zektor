@@ -244,3 +244,18 @@ func TestRetryGivesUp(t *testing.T) {
 		t.Fatalf("got %v after %d polls", err, polls.Load())
 	}
 }
+
+// A short rate limit is waited out a bounded number of times, then reported.
+func TestRateLimitWaitGivesUp(t *testing.T) {
+	var calls atomic.Int32
+	cl := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(429)
+	})
+	cl.MaxRetryWait = 2 * time.Second
+	_, err := cl.GetInstance(context.Background(), "5")
+	if err == nil || !IsTransient(err) || calls.Load() != maxTries {
+		t.Fatalf("got %v after %d calls", err, calls.Load())
+	}
+}
