@@ -195,10 +195,11 @@ func importChild(ctx context.Context, req resource.ImportStateRequest, resp *res
 
 // databaseGone tells a deleted database from one that is only not active: the roles
 // and IP rules routes answer 404 for both, while the database itself still answers
-// with its status (suspended, creating, error).
+// with its status (suspended, creating, error). One being deleted counts as gone,
+// its roles and rules with it.
 func databaseGone(ctx context.Context, c *client.Client, id string) (gone bool, status string, err error) {
 	inst, err := c.GetInstance(ctx, id)
-	if client.IsNotFound(err) {
+	if client.IsNotFound(err) || (err == nil && inst.Status == "deleting") {
 		return true, "", nil
 	}
 	if err != nil {

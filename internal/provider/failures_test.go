@@ -25,6 +25,13 @@ resource "zektor_database" "x" {
 `, region)
 }
 
+var instancePath = regexp.MustCompile(`^/api/instances/\d+$`)
+
+// isInstance reports whether r is method on a database itself, not one of its parts.
+func isInstance(r *http.Request, method string) bool {
+	return r.Method == method && instancePath.MatchString(r.URL.Path)
+}
+
 func createdOnce(f *fakeAPI) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		if len(f.instances) != 1 {
@@ -218,7 +225,7 @@ resource "zektor_role" "r" {
 					f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
 						if r.Method == "DELETE" && strings.Contains(r.URL.Path, "/roles/") {
 							roleDeleteSeen = true
-						} else if roleDeleteSeen && r.Method == "GET" && strings.Count(r.URL.Path, "/") == 3 {
+						} else if roleDeleteSeen && isInstance(r, "GET") {
 							roleDeleteSeen = false
 							problem(w, 500, "An unexpected error occurred.")
 							return true
@@ -271,7 +278,7 @@ resource "zektor_database" "x" {
 			{
 				PreConfig: f.with(func() {
 					f.intercept = func(_ http.ResponseWriter, r *http.Request) bool {
-						if r.Method == "PATCH" && strings.Count(r.URL.Path, "/") == 3 {
+						if isInstance(r, "PATCH") {
 							for _, i := range f.instances {
 								i.StorageMb += 2 * 1024
 							}
@@ -281,6 +288,69 @@ resource "zektor_database" "x" {
 				}),
 				Config: config("xyz-renamed"),
 				Check:  resource.TestCheckResourceAttr("zektor_database.x", "storage_size_gb", "7"),
+			},
+		},
+	})
+}
+
+// R4: the backend marks a database deleting at once and tears it down in the
+// background, which takes minutes. Destroying it doesn't wait for that, and a
+// gateway error on the way is tried again rather than failing the destroy.
+func TestDestroyLeavesTeardownToTheBackend(t *testing.T) {
+	f := newFakeAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: simpleDatabase(f, "fsn1")},
+			{
+				PreConfig: f.with(func() {
+					f.teardownRequests = 3
+					// The refresh reads the database first; the next read of it, the
+					// destroy's own, meets a gateway error.
+					gets := 0
+					f.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+						if isInstance(r, "GET") {
+							if gets++; gets == 2 {
+								gatewayError(w, 502)
+								return true
+							}
+						}
+						return false
+					}
+				}),
+				Config: providerBlock(f),
+				Check: func(*terraform.State) error {
+					if f.deletes != 1 {
+						return fmt.Errorf("DELETE sent %d times", f.deletes)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// R4: a database already being deleted (by an earlier destroy, or in the dashboard)
+// is gone for Terraform: refreshing drops it, and destroying sends no second DELETE.
+func TestDatabaseBeingDeletedIsGone(t *testing.T) {
+	f := newFakeAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: simpleDatabase(f, "fsn1")},
+			{
+				PreConfig: f.with(func() {
+					for _, i := range f.instances {
+						i.Status, i.Teardown = "deleting", 1<<30
+					}
+				}),
+				Config: providerBlock(f),
+				Check: func(*terraform.State) error {
+					if f.deletes != 0 {
+						return fmt.Errorf("DELETE sent %d times for a database already being deleted", f.deletes)
+					}
+					return nil
+				},
 			},
 		},
 	})

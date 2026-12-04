@@ -37,6 +37,9 @@ type fakeAPI struct {
 	creatingPolls int
 	// The next this many polls of any action answer a gateway error.
 	actionErrors int
+	// A deleted database answers as deleting to this many requests before it is gone.
+	// Like the backend's teardown, which takes minutes, it outlasts a test by default.
+	teardownRequests int
 	// Changing automatic growth fails with this message when set.
 	failStorage string
 
@@ -44,14 +47,15 @@ type fakeAPI struct {
 	intercept func(w http.ResponseWriter, r *http.Request) bool
 
 	// What was asked of it, for assertions.
-	scales []map[string]any
-	grows  []int
+	scales  []map[string]any
+	grows   []int
+	deletes int
 }
 
 type fakeInstance struct {
 	ID, TierID, ImageID, Location, Copies int
 	Name, Status, FailureMessage          string
-	StorageMb, AutoScaleLimitGb           int
+	StorageMb, AutoScaleLimitGb, Teardown int
 	AutoScale, Deleted                    bool
 	CreatedAt                             time.Time
 }
@@ -105,6 +109,8 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		roles:     map[int]*fakeRole{},
 		rules:     map[int]*fakeRule{},
 		actions:   map[int]*fakeAction{},
+
+		teardownRequests: 1 << 30,
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.server.Close)
@@ -250,6 +256,11 @@ func (f *fakeAPI) handle(w http.ResponseWriter, r *http.Request) {
 		f.create(w, body)
 	case len(parts) >= 3 && parts[1] == "instances":
 		inst, ok := f.instances[num(2)]
+		if ok && inst.Status == "deleting" {
+			if inst.Teardown--; inst.Teardown < 0 {
+				inst.Deleted = true
+			}
+		}
 		if !ok || inst.Deleted {
 			problem(w, 404, "Instance not found")
 			return
@@ -298,7 +309,9 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		inst.Name = body["name"].(string)
 		write(w, 200, f.instanceJSON(inst))
 	case r.Method == "DELETE" && sub == "":
-		inst.Deleted = true
+		// Like the backend: marked deleting at once, torn down in the background.
+		f.deletes++
+		inst.Status, inst.Teardown = "deleting", f.teardownRequests
 		w.WriteHeader(204)
 	case r.Method == "POST" && sub == "scale":
 		f.scales = append(f.scales, body)
@@ -431,22 +444,24 @@ func fakeNormalize(input string) (string, bool) {
 	return prefix.String(), true
 }
 
-// live counts what still exists, for the destroy check.
+// live counts what still exists, for the destroy check. A database being torn down
+// doesn't count: the backend finishes that on its own.
 func (f *fakeAPI) live() (instances, roles, rules int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, i := range f.instances {
-		if !i.Deleted {
+	gone := func(id int) bool { i := f.instances[id]; return i.Deleted || i.Status == "deleting" }
+	for id := range f.instances {
+		if !gone(id) {
 			instances++
 		}
 	}
 	for _, r := range f.roles {
-		if !r.Deleted && !f.instances[r.InstanceID].Deleted {
+		if !r.Deleted && !gone(r.InstanceID) {
 			roles++
 		}
 	}
 	for _, r := range f.rules {
-		if !f.instances[r.InstanceID].Deleted {
+		if !gone(r.InstanceID) {
 			rules++
 		}
 	}

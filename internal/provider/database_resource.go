@@ -521,28 +521,26 @@ func (r *databaseResource) Delete(ctx context.Context, req resource.DeleteReques
 		return
 	}
 	id := state.ID.ValueString()
-	if err := r.client.DeleteInstance(ctx, id); err != nil && !client.IsNotFound(err) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	// The backend marks a database deleting before it answers DELETE and tears it down
+	// in the background, which takes minutes. One already deleting is done, and
+	// sending DELETE again would only start a second teardown.
+	var inst *client.Instance
+	err := r.client.Retry(ctx, func() (err error) {
+		inst, err = r.client.GetInstance(ctx, id)
+		return err
+	})
+	if client.IsNotFound(err) || (err == nil && inst.Status == "deleting") {
+		return
+	}
+	if err != nil {
 		resp.Diagnostics.AddError("Couldn't delete database "+id, err.Error())
 		return
 	}
-
-	// Gone once the API no longer answers for it.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	for {
-		if _, err := r.client.GetInstance(ctx, id); client.IsNotFound(err) {
-			return
-		} else if err != nil && ctx.Err() == nil {
-			resp.Diagnostics.AddError("Couldn't confirm database "+id+" is deleted", err.Error())
-			return
-		}
-		select {
-		case <-ctx.Done():
-			resp.Diagnostics.AddError("Database "+id+" is still being deleted",
-				"The API accepted the deletion, but it hasn't finished after 10 minutes. Check the dashboard.")
-			return
-		case <-time.After(r.client.PollInterval):
-		}
+	if err := r.client.DeleteInstance(ctx, id); err != nil && !client.IsNotFound(err) {
+		resp.Diagnostics.AddError("Couldn't delete database "+id, err.Error())
 	}
 }
 
@@ -587,7 +585,8 @@ func (r *databaseResource) applyStorage(ctx context.Context, id string, plan, st
 	return diags
 }
 
-// read fills the model from the API, and reports false when the database is gone.
+// read fills the model from the API, and reports false when the database is gone or
+// being deleted, which can't be stopped.
 // storage_gb is what the configuration asked for and is left alone; storage_size_gb
 // is what the database has.
 func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations []client.Location) (bool, diag.Diagnostics) {
@@ -595,7 +594,7 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 	id := m.ID.ValueString()
 
 	inst, err := r.client.GetInstance(ctx, id)
-	if client.IsNotFound(err) {
+	if client.IsNotFound(err) || (err == nil && inst.Status == "deleting") {
 		return false, diags
 	}
 	if err != nil {
