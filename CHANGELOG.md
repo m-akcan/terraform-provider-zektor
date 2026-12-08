@@ -1,3 +1,7 @@
+## Unreleased
+
+- `zektor_database`: `deletion_protection`. While it is on, deleting the database is refused, `terraform destroy` included.
+
 ## 0.1.0 (unreleased)
 
 First release.

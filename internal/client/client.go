@@ -310,6 +310,7 @@ type Instance struct {
 	AutoScalingLimitGb int64        `json:"autoScalingLimitGb"`
 	StorageGrowable    bool         `json:"storageGrowable"`
 	StorageMaxGb       int64        `json:"storageMaxGb"`
+	DeletionProtection bool         `json:"deletionProtection"`
 }
 
 type CreateInstanceRequest struct {
@@ -351,6 +352,12 @@ func (c *Client) CreateInstance(ctx context.Context, req CreateInstanceRequest) 
 
 func (c *Client) RenameInstance(ctx context.Context, id, name string) error {
 	return c.do(ctx, http.MethodPatch, "/api/instances/"+id, map[string]string{"name": name}, nil)
+}
+
+// SetDeletionProtection turns deletion protection on or off. While it is on, deleting
+// the database is refused (409).
+func (c *Client) SetDeletionProtection(ctx context.Context, id string, on bool) error {
+	return c.do(ctx, http.MethodPut, "/api/instances/"+id+"/deletion-protection", map[string]bool{"on": on}, nil)
 }
 
 // ScaleInstance moves an instance to another plan; upScale says which way it goes.
