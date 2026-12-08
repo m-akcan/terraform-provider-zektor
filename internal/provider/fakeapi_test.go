@@ -64,7 +64,7 @@ type fakeInstance struct {
 	Name, Status, FailureMessage          string
 	StorageMb, AutoScaleLimitGb, Teardown int
 	CreateAction                          int
-	AutoScale, Deleted                    bool
+	AutoScale, Deleted, Protected         bool
 	CreatedAt                             time.Time
 }
 
@@ -188,7 +188,7 @@ func (f *fakeAPI) instanceJSON(i *fakeInstance) map[string]any {
 		"dockerImageId":    i.ImageID,
 		"dbName":           "postgres",
 		"dbStorageLimitMb": i.StorageMb, "enableAutoScale": i.AutoScale, "autoScalingLimitGb": i.AutoScaleLimitGb,
-		"storageGrowable": true, "storageMaxGb": 1000,
+		"storageGrowable": true, "storageMaxGb": 1000, "deletionProtection": i.Protected,
 	}
 }
 
@@ -331,6 +331,11 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 	case r.Method == "PATCH" && sub == "":
 		inst.Name = body["name"].(string)
 		write(w, 200, f.instanceJSON(inst))
+	case r.Method == "PUT" && sub == "deletion-protection":
+		inst.Protected = body["on"].(bool)
+		write(w, 200, f.instanceJSON(inst))
+	case r.Method == "DELETE" && sub == "" && inst.Protected:
+		problem(w, 409, "Turn off deletion protection first.")
 	case r.Method == "DELETE" && sub == "":
 		// Like the backend: marked deleting at once, torn down in the background.
 		f.deletes++

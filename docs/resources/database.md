@@ -50,6 +50,7 @@ resource "zektor_database" "payments" {
 
 - `auto_grow` (Boolean) Grow storage automatically when it is 80 % full. Needs `auto_grow_limit_gb`.
 - `auto_grow_limit_gb` (Number) Largest size automatic growth may reach, in GB. Must be above the database's size.
+- `deletion_protection` (Boolean) While `true`, deleting the database is refused, by `terraform destroy` too: set it to `false` and apply first. In a team account only an admin can change it. Leave it out to keep what the dashboard has.
 - `high_availability` (Boolean) Run three copies on separate servers with automatic failover. Every copy is billed. Can't be changed after creation.
 - `storage_gb` (Number) Least storage the database should have, in GB: raising it above `storage_size_gb` grows the storage online. Storage never shrinks, so lowering it changes nothing. Leave it out to keep what the plan includes. Automatic growth can take the database above it. Storage above what the plan includes is billed at €0.15 (net) per GB and month.
 - `version` (String) PostgreSQL major version, such as `18` (or a full one, such as `18.1`, to create it on that release). Defaults to the plan's default. The major version can't be changed by Terraform: upgrade in the dashboard under Settings → Version, then set the new version here.

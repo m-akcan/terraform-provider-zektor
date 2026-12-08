@@ -335,10 +335,50 @@ resource "zektor_role" "admin" {
 				resource.TestCheckResourceAttr("zektor_database.ha", "engine_version", "18.1"),
 				resource.TestCheckResourceAttr("zektor_database.ha", "storage_size_gb", "10"),
 				resource.TestCheckNoResourceAttr("zektor_database.ha", "storage_gb"),
+				resource.TestCheckResourceAttr("zektor_database.ha", "deletion_protection", "false"),
 				resource.TestCheckResourceAttr("zektor_role.admin", "superuser", "true"),
 				resource.TestCheckResourceAttr("zektor_role.admin", "attributes.#", "0"),
 			),
 		}},
+	})
+}
+
+// With deletion protection on, terraform destroy is refused; turned off, it deletes.
+func TestDeletionProtection(t *testing.T) {
+	f := newFakeAPI(t)
+	config := func(on bool) string {
+		return providerBlock(f) + fmt.Sprintf(`
+resource "zektor_database" "main" {
+  name                = "orders"
+  plan                = "AKPG-5"
+  region              = "fsn1"
+  deletion_protection = %t
+}
+`, on)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		CheckDestroy: func(*terraform.State) error {
+			if i, _, _ := f.live(); i != 0 {
+				return fmt.Errorf("left behind: %d databases", i)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: config(true),
+				Check:  resource.TestCheckResourceAttr("zektor_database.main", "deletion_protection", "true"),
+			},
+			{
+				Config:      config(true),
+				Destroy:     true,
+				ExpectError: regexp.MustCompile(`Turn off deletion protection first`),
+			},
+			{
+				Config: config(false),
+				Check:  resource.TestCheckResourceAttr("zektor_database.main", "deletion_protection", "false"),
+			},
+		},
 	})
 }
 

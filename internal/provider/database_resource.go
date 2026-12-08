@@ -48,15 +48,16 @@ func NewDatabaseResource() resource.Resource { return &databaseResource{} }
 type databaseResource struct{ client *client.Client }
 
 type databaseModel struct {
-	ID               types.String `tfsdk:"id"`
-	Name             types.String `tfsdk:"name"`
-	Plan             types.String `tfsdk:"plan"`
-	Region           types.String `tfsdk:"region"`
-	Version          types.String `tfsdk:"version"`
-	HighAvailability types.Bool   `tfsdk:"high_availability"`
-	StorageGB        types.Int64  `tfsdk:"storage_gb"`
-	AutoGrow         types.Bool   `tfsdk:"auto_grow"`
-	AutoGrowLimitGB  types.Int64  `tfsdk:"auto_grow_limit_gb"`
+	ID                 types.String `tfsdk:"id"`
+	Name               types.String `tfsdk:"name"`
+	Plan               types.String `tfsdk:"plan"`
+	Region             types.String `tfsdk:"region"`
+	Version            types.String `tfsdk:"version"`
+	HighAvailability   types.Bool   `tfsdk:"high_availability"`
+	StorageGB          types.Int64  `tfsdk:"storage_gb"`
+	AutoGrow           types.Bool   `tfsdk:"auto_grow"`
+	AutoGrowLimitGB    types.Int64  `tfsdk:"auto_grow_limit_gb"`
+	DeletionProtection types.Bool   `tfsdk:"deletion_protection"`
 
 	EngineVersion types.String `tfsdk:"engine_version"`
 	StorageSizeGB types.Int64  `tfsdk:"storage_size_gb"`
@@ -144,6 +145,13 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				Computed:            true,
 				PlanModifiers:       keepInt,
 				Validators:          []validator.Int64{int64validator.Between(1, 1000)},
+			},
+			"deletion_protection": schema.BoolAttribute{
+				MarkdownDescription: "While `true`, deleting the database is refused, by `terraform destroy` too: set it to `false` and apply first. " +
+					"In a team account only an admin can change it. Leave it out to keep what the dashboard has.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"engine_version": schema.StringAttribute{
 				MarkdownDescription: "Full PostgreSQL version running, such as `18.1`.",
@@ -342,6 +350,7 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	// delete it. What wasn't done shows up as a difference, and the next apply retries.
 	planned := plan
 	storageDiags := r.applyStorage(ctx, id, plan, databaseModel{})
+	storageDiags.Append(r.applyProtection(ctx, id, plan, databaseModel{})...)
 	found, readDiags := r.read(ctx, &plan, locations)
 	if readDiags.HasError() || !found {
 		plan = withoutUnknowns(planned)
@@ -356,6 +365,9 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 		}
 		if !planned.AutoGrowLimitGB.IsUnknown() {
 			plan.AutoGrowLimitGB = planned.AutoGrowLimitGB
+		}
+		if !planned.DeletionProtection.IsUnknown() {
+			plan.DeletionProtection = planned.DeletionProtection
 		}
 	}
 	for _, d := range append(storageDiags, readDiags...) {
@@ -511,6 +523,10 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(r.applyProtection(ctx, id, plan, state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	planned := plan
 	found, diags := r.read(ctx, &plan, nil)
 	if !found || diags.HasError() {
@@ -649,6 +665,19 @@ func (r *databaseResource) applyStorage(ctx context.Context, id string, plan, st
 	return diags
 }
 
+// applyProtection turns deletion protection on or off where the plan asks for what the
+// database doesn't have. A new database starts without it.
+func (r *databaseResource) applyProtection(ctx context.Context, id string, plan, state databaseModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if plan.DeletionProtection.IsNull() || plan.DeletionProtection.IsUnknown() || plan.DeletionProtection.ValueBool() == state.DeletionProtection.ValueBool() {
+		return diags
+	}
+	if err := r.client.SetDeletionProtection(ctx, id, plan.DeletionProtection.ValueBool()); err != nil {
+		diags.AddAttributeError(path.Root("deletion_protection"), "Couldn't change deletion protection", err.Error())
+	}
+	return diags
+}
+
 // read fills the model from the API, and reports false when the database is gone.
 // storage_gb is what the configuration asked for and is left alone; storage_size_gb
 // is what the database has.
@@ -688,6 +717,7 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 	m.StorageSizeGB = types.Int64Value(sizeGB(inst))
 	m.AutoGrow = types.BoolValue(inst.EnableAutoScale)
 	m.AutoGrowLimitGB = types.Int64Value(inst.AutoScalingLimitGb)
+	m.DeletionProtection = types.BoolValue(inst.DeletionProtection)
 	m.DatabaseName = types.StringValue("postgres")
 	if inst.DBName != nil && *inst.DBName != "" {
 		m.DatabaseName = types.StringValue(*inst.DBName)
@@ -766,6 +796,9 @@ func fillUnknowns(m, known databaseModel) databaseModel {
 	num(&m.AutoGrowLimitGB, known.AutoGrowLimitGB)
 	if m.AutoGrow.IsUnknown() {
 		m.AutoGrow = known.AutoGrow
+	}
+	if m.DeletionProtection.IsUnknown() {
+		m.DeletionProtection = known.DeletionProtection
 	}
 	return m
 }
