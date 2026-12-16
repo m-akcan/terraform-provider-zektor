@@ -414,6 +414,9 @@ func TestValidation(t *testing.T) {
   region = "fsn1"
   version = "11.4"
 }`, `can't run MariaDB 11.4`},
+		"plans of an unknown engine": {`data "zektor_plans" "x" {
+  engine = "valkey"
+}`, `value must be one of`},
 		"bad cidr": {`resource "zektor_ip_rule" "x" {
   database_id = "1"
   cidr = "203.0.113.300"

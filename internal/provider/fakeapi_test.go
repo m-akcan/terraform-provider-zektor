@@ -106,12 +106,13 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		t:      t,
 		nextID: 100,
 		tiers: []map[string]any{
+			// MariaDB plans, as the API lists them to an account MariaDB is open to. Listed first,
+			// as the API may: zektor_plans still puts PostgreSQL first at the same price.
+			{"id": 18, "name": "AKMD-10", "monthlyPriceEur": 12, "product": "mariadb", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": mariaDBImages},
+			{"id": 19, "name": "AKMD-20", "monthlyPriceEur": 20, "product": "mariadb", "productGroup": "database", "memoryMb": 2048, "vCpuAllocation": 1, "storageMb": 5120, "dockerImages": mariaDBImages},
 			{"id": 1, "name": "AKPG-5", "monthlyPriceEur": 5, "product": "postgres", "productGroup": "database", "memoryMb": 512, "vCpuAllocation": 0.25, "storageMb": 5120, "dockerImages": images},
 			{"id": 2, "name": "AKPG-10", "monthlyPriceEur": 12, "product": "postgres", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": images},
 			{"id": 3, "name": "AKPG-80", "monthlyPriceEur": 85, "product": "postgres", "productGroup": "database", "memoryMb": 8192, "vCpuAllocation": 2, "storageMb": 10240, "dockerImages": images},
-			// MariaDB plans, as the API lists them to an account MariaDB is open to.
-			{"id": 18, "name": "AKMD-10", "monthlyPriceEur": 12, "product": "mariadb", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": mariaDBImages},
-			{"id": 19, "name": "AKMD-20", "monthlyPriceEur": 20, "product": "mariadb", "productGroup": "database", "memoryMb": 2048, "vCpuAllocation": 1, "storageMb": 5120, "dockerImages": mariaDBImages},
 			{"id": 9, "name": "AKVK-1", "monthlyPriceEur": 3, "product": "valkey", "productGroup": "cache", "memoryMb": 256, "dockerImages": []map[string]any{}},
 		},
 		locations: []map[string]any{
@@ -436,6 +437,10 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 			problem(w, 400, "Role attributes aren't available for MariaDB.")
 			return
 		}
+		if f.mariaDB(inst) && body["isDefault"].(bool) {
+			problem(w, 400, "A MariaDB has one owner user, created with the database.")
+			return
+		}
 		role := &fakeRole{ID: f.id(), InstanceID: inst.ID, Name: name, Username: fmt.Sprintf("%s.zk%d", name, inst.ID),
 			IsDefault: body["isDefault"].(bool), Attributes: attributes}
 		f.roles[role.ID] = role
@@ -462,6 +467,10 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		role, ok := f.roles[id]
 		if !ok || role.Deleted || role.InstanceID != inst.ID {
 			problem(w, 404, "Role not found")
+			return
+		}
+		if f.mariaDB(inst) && role.IsDefault {
+			problem(w, 409, "Cannot delete the owner user. The database's connection details use it.")
 			return
 		}
 		role.Deleted = true

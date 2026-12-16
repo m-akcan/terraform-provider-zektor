@@ -29,6 +29,10 @@ func mariaDBConfig(f *fakeAPI, c mariaDBDB) string {
 	return providerBlock(f) + fmt.Sprintf(`
 data "zektor_plans" "all" {}
 
+data "zektor_plans" "mariadb" {
+  engine = "mariadb"
+}
+
 resource "zektor_database" "main" {
   name   = "shop"
   plan   = %q
@@ -95,7 +99,12 @@ func TestMariaDB(t *testing.T) {
 					resource.TestMatchResourceAttr("zektor_role.app", "connection_string",
 						regexp.MustCompile(`^mysql://\w+\.zk\d+:pw-\d+@eu-edge\.zektor\.io:3306/app\?ssl-mode=REQUIRED$`)),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.#", "5"),
+					// AKPG-10 and AKMD-10 cost the same: PostgreSQL first, whatever the API's order.
+					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.1.name", "AKPG-10"),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.name", "AKMD-10"),
+					resource.TestCheckResourceAttr("data.zektor_plans.mariadb", "plans.#", "2"),
+					resource.TestCheckResourceAttr("data.zektor_plans.mariadb", "plans.0.name", "AKMD-10"),
+					resource.TestCheckResourceAttr("data.zektor_plans.mariadb", "plans.1.name", "AKMD-20"),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.engine", "mariadb"),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.versions.0", "12.3.3"),
 				),
@@ -145,6 +154,38 @@ resource "zektor_role" "reporting" {
 			},
 			{
 				Config: mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: `
+resource "zektor_role" "admin" {
+  database_id = zektor_database.main.id
+  name        = "admin"
+  superuser   = true
+}
+`}),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`No second owner user on MariaDB`),
+			},
+			// The owner user made with the database can be imported, superuser and all,
+			// and plans clean; it can't be destroyed, so it is let go of instead.
+			{
+				Config:             mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: ownerRole}),
+				ResourceName:       "zektor_role.owner",
+				ImportState:        true,
+				ImportStateIdFunc:  f.ownerID,
+				ImportStatePersist: true,
+				Check:              resource.TestCheckResourceAttr("zektor_role.owner", "superuser", "true"),
+			},
+			{
+				Config:   mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: ownerRole}),
+				PlanOnly: true,
+			},
+			{
+				Config:      mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10}),
+				ExpectError: regexp.MustCompile(`Cannot delete the owner user`),
+			},
+			{
+				Config: forget(mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: ownerRole}), "zektor_role", "owner"),
+			},
+			{
+				Config: mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: `
 resource "zektor_ip_rule" "app" {
   database_id = zektor_database.main.id
   role_id     = zektor_role.app.id
@@ -173,6 +214,26 @@ resource "zektor_ip_rule" "app" {
 			},
 		},
 	})
+}
+
+const ownerRole = `
+resource "zektor_role" "owner" {
+  database_id = zektor_database.main.id
+  name        = "owner"
+  superuser   = true
+}
+`
+
+// ownerID is the import ID of the one MariaDB's owner user.
+func (f *fakeAPI) ownerID(*terraform.State) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.roles {
+		if r.IsDefault && !r.Deleted && f.mariaDB(f.instances[r.InstanceID]) {
+			return fmt.Sprintf("%d/%d", r.InstanceID, r.ID), nil
+		}
+	}
+	return "", fmt.Errorf("no MariaDB owner user")
 }
 
 // What MariaDB doesn't have stops the plan of a new database, before it is created.

@@ -8,11 +8,15 @@ MariaDB. A plan decides the engine: `AKMD-*` plans run MariaDB 12.3, listed only
   as for PostgreSQL. Changing a MariaDB database's plan, and `high_availability = true` on a MariaDB plan, stop the
   plan with an error, as do a version change and a move to another engine's plan.
 - `zektor_role`: on a MariaDB database a role is a user with all privileges on `app`; `connection_string` is a
-  `mysql://…/app?ssl-mode=REQUIRED` URL and `port` is 3306. `attributes` on a MariaDB database stop the plan.
+  `mysql://…/app?ssl-mode=REQUIRED` URL and `port` is 3306. `attributes` and `superuser = true` on a MariaDB database
+  stop the plan. Its owner user can be imported but not destroyed (the API refuses); remove it from the state instead.
 - `zektor_ip_rule`: `role_id` on a MariaDB database stops the plan; its rules apply to the whole database. For a
-  database created in the same apply, `attributes` and `role_id` stop the apply, before the role or rule is created.
-- `zektor_plans`: every plan has an `engine`, and the list includes MariaDB plans where the account sees them. A
-  configuration that picks a plan by size alone should filter on `engine` too.
+  database created in the same apply, `attributes`, `superuser` and `role_id` stop the apply, before the role or rule
+  is created.
+- `zektor_plans`: every plan has an `engine`, and the list includes MariaDB plans where the account sees them. New
+  optional `engine` lists one engine's plans. The order is now fixed: by price, PostgreSQL first at the same price,
+  then by name. A configuration that picks a plan by size alone should set `engine = "postgres"`, or it may pick a
+  MariaDB plan once MariaDB is open to the account.
 
 ## 0.2.0
 

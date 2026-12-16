@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   A login role on a PostgreSQL database, or a user on a MariaDB one, with its password.
   The password exists only in the answer to creating the role: Zektor keeps no copy. Terraform stores it in its state as a sensitive value, so keep your state somewhere private. A role can't be changed: changing any argument deletes it and creates a new one with a new password.
-  A MariaDB user has all privileges on the app database and none outside it; it takes no attributes.
+  A MariaDB user has all privileges on the app database and none outside it; it takes no attributes and can't be a superuser. The owner user a MariaDB database is created with can be imported, but not destroyed: the API refuses deleting it, because the database's connection details name it. Remove it from the state instead, with a removed block or terraform state rm.
 ---
 
 # zektor_role (Resource)
@@ -14,7 +14,7 @@ A login role on a PostgreSQL database, or a user on a MariaDB one, with its pass
 
 The password exists only in the answer to creating the role: Zektor keeps no copy. Terraform stores it in its state as a sensitive value, so keep your state somewhere private. A role can't be changed: changing any argument deletes it and creates a new one with a new password.
 
-A MariaDB user has all privileges on the `app` database and none outside it; it takes no `attributes`.
+A MariaDB user has all privileges on the `app` database and none outside it; it takes no `attributes` and can't be a `superuser`. The owner user a MariaDB database is created with can be imported, but not destroyed: the API refuses deleting it, because the database's connection details name it. Remove it from the state instead, with a `removed` block or `terraform state rm`.
 
 ## Example Usage
 
@@ -60,7 +60,7 @@ output "shop_url" {
 ### Optional
 
 - `attributes` (Set of String) Predefined PostgreSQL roles to grant, such as `pg_read_all_data` for a read-only role or `pg_read_all_data` and `pg_write_all_data` for an application. PostgreSQL only: on a MariaDB database the plan stops with an error (for a database created in the same apply, the apply stops before the role is created).
-- `superuser` (Boolean) Make it a role like the database's default one: a superuser, or an owner with full access to the data on databases that don't allow superusers. `attributes` is then ignored. On MariaDB every user already has those rights.
+- `superuser` (Boolean) Make it a role like the database's default one: a superuser, or an owner with full access to the data on databases that don't allow superusers. `attributes` is then ignored. PostgreSQL only: a MariaDB database has one owner user, created with it, and every user has all privileges on its `app` database. `true` on a new MariaDB user stops the plan; the owner user, imported, reads `true`.
 
 ### Read-Only
 

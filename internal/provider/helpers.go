@@ -28,6 +28,15 @@ const (
 // product (valkey) the provider doesn't manage.
 func engineOf(t client.PricingTier) string { return strings.ToLower(t.Product) }
 
+// instanceEngine is the engine a database runs, from its plan. An answer without a
+// product, as older ones were, is PostgreSQL.
+func instanceEngine(inst *client.Instance) string {
+	if e := engineOf(inst.PricingTier); e != "" {
+		return e
+	}
+	return enginePostgres
+}
+
 // isDatabase reports whether a plan runs a database the provider manages.
 func isDatabase(t client.PricingTier) bool {
 	e := engineOf(t)

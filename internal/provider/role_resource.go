@@ -68,7 +68,10 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"The password exists only in the answer to creating the role: Zektor keeps no copy. Terraform stores it in its " +
 			"state as a sensitive value, so keep your state somewhere private. A role can't be changed: changing any " +
 			"argument deletes it and creates a new one with a new password.\n\n" +
-			"A MariaDB user has all privileges on the `app` database and none outside it; it takes no `attributes`.",
+			"A MariaDB user has all privileges on the `app` database and none outside it; it takes no `attributes` and can't be a `superuser`. " +
+			"The owner user a MariaDB database is created with can be imported, but not destroyed: the API refuses deleting it, " +
+			"because the database's connection details name it. Remove it from the state instead, with a `removed` block or " +
+			"`terraform state rm`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The role's id. Import a role as `<database id>/<role id>`.",
@@ -92,7 +95,9 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			},
 			"superuser": schema.BoolAttribute{
 				MarkdownDescription: "Make it a role like the database's default one: a superuser, or an owner with full access to the data " +
-					"on databases that don't allow superusers. `attributes` is then ignored. On MariaDB every user already has those rights.",
+					"on databases that don't allow superusers. `attributes` is then ignored. PostgreSQL only: a MariaDB database has one owner " +
+					"user, created with it, and every user has all privileges on its `app` database. `true` on a new MariaDB user stops the plan; " +
+					"the owner user, imported, reads `true`.",
 				Optional:      true,
 				Computed:      true,
 				Default:       booldefault.StaticBool(false),
@@ -149,8 +154,9 @@ func (r *roleResource) ImportState(ctx context.Context, req resource.ImportState
 	importChild(ctx, req, resp, "role")
 }
 
-// ModifyPlan stops attributes for a MariaDB database, which has none, when the
-// database already exists. For one created in the same apply the API refuses them.
+// ModifyPlan stops attributes and superuser for a MariaDB database, which has neither,
+// once the database's id is known: while planning for a database that exists, during
+// the apply for one created in the same apply.
 func (r *roleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return // destroy
@@ -160,15 +166,26 @@ func (r *roleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	if !req.State.Raw.IsNull() {
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	}
-	if resp.Diagnostics.HasError() || plan.Attributes.IsUnknown() || len(plan.Attributes.Elements()) == 0 {
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	if plan.Attributes.Equal(state.Attributes) && plan.DatabaseID.Equal(state.DatabaseID) {
-		return // nothing new to check
+	// Only what is new is checked: an imported MariaDB owner user reads superuser = true.
+	sameDatabase := plan.DatabaseID.Equal(state.DatabaseID)
+	attributes := !plan.Attributes.IsUnknown() && len(plan.Attributes.Elements()) > 0 &&
+		!(sameDatabase && plan.Attributes.Equal(state.Attributes))
+	superuser := plan.Superuser.ValueBool() && !(sameDatabase && state.Superuser.ValueBool())
+	if (!attributes && !superuser) || !isMariaDB(ctx, r.client, plan.DatabaseID) {
+		return
 	}
-	if isMariaDB(ctx, r.client, plan.DatabaseID) {
+	db := plan.DatabaseID.ValueString()
+	if attributes {
 		resp.Diagnostics.AddAttributeError(path.Root("attributes"), "No attributes on MariaDB",
-			"Database "+plan.DatabaseID.ValueString()+" runs MariaDB, whose users have all privileges on the app database and take no attributes. Leave attributes out.")
+			"Database "+db+" runs MariaDB, whose users have all privileges on the app database and take no attributes. Leave attributes out.")
+	}
+	if superuser {
+		resp.Diagnostics.AddAttributeError(path.Root("superuser"), "No second owner user on MariaDB",
+			"Database "+db+" runs MariaDB, which has one owner user, created with the database. Every other user has the same "+
+				"privileges on the app database. Leave superuser out.")
 	}
 }
 

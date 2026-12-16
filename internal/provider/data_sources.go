@@ -4,8 +4,10 @@ import (
 	"context"
 	"sort"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/m-akcan/terraform-provider-zektor/internal/client"
@@ -33,7 +35,8 @@ type planModel struct {
 }
 
 type plansModel struct {
-	Plans []planModel `tfsdk:"plans"`
+	Engine types.String `tfsdk:"engine"`
+	Plans  []planModel  `tfsdk:"plans"`
 }
 
 func (d *plansDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -42,10 +45,15 @@ func (d *plansDataSource) Metadata(_ context.Context, req datasource.MetadataReq
 
 func (d *plansDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The plans a database can be created on or moved to, cheapest first: PostgreSQL (`AKPG-*`) and " +
-			"MariaDB (`AKMD-*`) plans together. Pick one engine's plans by their `engine`. " +
+		MarkdownDescription: "The plans a database can be created on or moved to: PostgreSQL (`AKPG-*`) and MariaDB (`AKMD-*`) " +
+			"plans, or one engine's with `engine`. Cheapest first; plans of the same price PostgreSQL first, then by name. " +
 			"MariaDB plans are listed only to accounts MariaDB is open to.",
 		Attributes: map[string]schema.Attribute{
+			"engine": schema.StringAttribute{
+				MarkdownDescription: "List only this engine's plans: `postgres` or `mariadb`. Leave it out for both.",
+				Optional:            true,
+				Validators:          []validator.String{stringvalidator.OneOf(enginePostgres, engineMariaDB)},
+			},
 			"plans": schema.ListNestedAttribute{
 				Computed: true,
 				NestedObject: schema.NestedAttributeObject{
@@ -71,8 +79,13 @@ func (d *plansDataSource) Configure(_ context.Context, req datasource.ConfigureR
 	d.client = configureClient(req.ProviderData, &resp.Diagnostics)
 }
 
-func (d *plansDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
+func (d *plansDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	if notConfigured(d.client, &resp.Diagnostics) {
+		return
+	}
+	var cfg plansModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 	tiers, err := d.client.ListPlans(ctx)
@@ -80,11 +93,22 @@ func (d *plansDataSource) Read(ctx context.Context, _ datasource.ReadRequest, re
 		resp.Diagnostics.AddError("Couldn't read the plans", err.Error())
 		return
 	}
-	sort.SliceStable(tiers, func(i, j int) bool { return tiers[i].MonthlyPriceEur < tiers[j].MonthlyPriceEur })
+	// The API's order isn't stable, and plans of two engines share prices: picking the
+	// first plan that fits must not land on another engine's from one run to the next.
+	sort.SliceStable(tiers, func(i, j int) bool {
+		a, b := tiers[i], tiers[j]
+		if a.MonthlyPriceEur != b.MonthlyPriceEur {
+			return a.MonthlyPriceEur < b.MonthlyPriceEur
+		}
+		if ea, eb := engineOf(a), engineOf(b); ea != eb {
+			return ea == enginePostgres
+		}
+		return a.Name < b.Name
+	})
 
-	out := plansModel{Plans: []planModel{}}
+	out := plansModel{Engine: cfg.Engine, Plans: []planModel{}}
 	for _, t := range tiers {
-		if !isDatabase(t) {
+		if !isDatabase(t) || (!cfg.Engine.IsNull() && engineOf(t) != cfg.Engine.ValueString()) {
 			continue
 		}
 		versions := []string{}

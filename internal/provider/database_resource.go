@@ -263,6 +263,11 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if engine == "" {
 		engine = enginePostgres
 	}
+	if state.Engine.IsNull() && !req.Plan.Raw.Equal(req.State.Raw) {
+		// Kept as null, the stored value would contradict what the update reads back
+		// when the plan was made without a refresh.
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("engine"), engine)...)
+	}
 	fixed := func(attr string, planned, current string, hint string) {
 		if planned == current || current == "" {
 			return
@@ -583,7 +588,7 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 			resp.Diagnostics.AddError("Couldn't read the database", err.Error())
 			return
 		}
-		if engineOf(*target) != engineOf(current.PricingTier) {
+		if engineOf(*target) != instanceEngine(current) {
 			resp.Diagnostics.AddAttributeError(path.Root("plan"), "Can't change plan", otherEngine(target.Name, engineOf(*target)))
 			return
 		}
@@ -784,10 +789,7 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		diags.AddError("Not a database", fmt.Sprintf("Instance %s runs %s, not PostgreSQL or MariaDB.", id, inst.PricingTier.Product))
 		return true, diags
 	}
-	engine := engineOf(inst.PricingTier)
-	if engine == "" {
-		engine = enginePostgres // an answer without a product, as older ones were
-	}
+	engine := instanceEngine(inst)
 	m.Engine = types.StringValue(engine)
 
 	m.Name = types.StringValue(inst.Name)
