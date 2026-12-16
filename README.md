@@ -1,7 +1,7 @@
 # Terraform Provider for Zektor.io
 
 Manage [Zektor.io](https://zektor.io) managed PostgreSQL and MariaDB with Terraform: databases, the roles you connect
-as, and the addresses allowed to connect. The plan decides the engine: `AKPG-*` plans run PostgreSQL, `AKMD-*` plans
+as, and the addresses allowed to connect. The plan decides the engine: `AKPG-*` plans run PostgreSQL, `MD-*` plans
 MariaDB.
 
 ```terraform

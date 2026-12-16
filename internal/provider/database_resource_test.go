@@ -39,14 +39,14 @@ func TestUnchangeable(t *testing.T) {
 // A MariaDB's plan is refused by the API, so Update refuses it too; the same plan in
 // other letters isn't a change. PostgreSQL's plan changes in place.
 func TestUnchangeableMariaDBPlan(t *testing.T) {
-	state := databaseModel{Engine: types.StringValue("mariadb"), Plan: types.StringValue("AKMD-10"), Region: types.StringValue("fsn1"),
+	state := databaseModel{Engine: types.StringValue("mariadb"), Plan: types.StringValue("MD-10"), Region: types.StringValue("fsn1"),
 		Version: types.StringValue("12.3"), HighAvailability: types.BoolValue(false)}
 	plan := state
-	plan.Plan, plan.Version = types.StringValue("akmd-10"), types.StringValue("12.3.3")
+	plan.Plan, plan.Version = types.StringValue("md-10"), types.StringValue("12.3.3")
 	if got := unchangeable(plan, state); len(got) != 0 {
 		t.Fatalf("same plan and major: got %v", got)
 	}
-	plan.Plan = types.StringValue("AKMD-20")
+	plan.Plan = types.StringValue("MD-20")
 	if got := unchangeable(plan, state); !slices.Equal(got, []string{"plan"}) {
 		t.Fatalf("MariaDB plan: got %v", got)
 	}

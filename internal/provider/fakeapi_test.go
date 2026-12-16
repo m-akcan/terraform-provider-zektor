@@ -108,8 +108,8 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		tiers: []map[string]any{
 			// MariaDB plans, as the API lists them to an account MariaDB is open to. Listed first,
 			// as the API may: zektor_plans still puts PostgreSQL first at the same price.
-			{"id": 18, "name": "AKMD-10", "monthlyPriceEur": 12, "product": "mariadb", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": mariaDBImages},
-			{"id": 19, "name": "AKMD-20", "monthlyPriceEur": 20, "product": "mariadb", "productGroup": "database", "memoryMb": 2048, "vCpuAllocation": 1, "storageMb": 5120, "dockerImages": mariaDBImages},
+			{"id": 18, "name": "MD-10", "monthlyPriceEur": 12, "product": "mariadb", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": mariaDBImages},
+			{"id": 19, "name": "MD-20", "monthlyPriceEur": 20, "product": "mariadb", "productGroup": "database", "memoryMb": 2048, "vCpuAllocation": 1, "storageMb": 5120, "dockerImages": mariaDBImages},
 			{"id": 1, "name": "AKPG-5", "monthlyPriceEur": 5, "product": "postgres", "productGroup": "database", "memoryMb": 512, "vCpuAllocation": 0.25, "storageMb": 5120, "dockerImages": images},
 			{"id": 2, "name": "AKPG-10", "monthlyPriceEur": 12, "product": "postgres", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": images},
 			{"id": 3, "name": "AKPG-80", "monthlyPriceEur": 85, "product": "postgres", "productGroup": "database", "memoryMb": 8192, "vCpuAllocation": 2, "storageMb": 10240, "dockerImages": images},

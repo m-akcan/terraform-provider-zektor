@@ -45,7 +45,7 @@ func (d *plansDataSource) Metadata(_ context.Context, req datasource.MetadataReq
 
 func (d *plansDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The plans a database can be created on or moved to: PostgreSQL (`AKPG-*`) and MariaDB (`AKMD-*`) " +
+		MarkdownDescription: "The plans a database can be created on or moved to: PostgreSQL (`AKPG-*`) and MariaDB (`MD-*`) " +
 			"plans, or one engine's with `engine`. Cheapest first; plans of the same price PostgreSQL first, then by name. " +
 			"MariaDB plans are listed only to accounts MariaDB is open to.",
 		Attributes: map[string]schema.Attribute{

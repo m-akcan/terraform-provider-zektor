@@ -81,7 +81,7 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A managed PostgreSQL or MariaDB database. The plan decides the engine: `AKPG-*` plans run PostgreSQL, " +
-			"`AKMD-*` plans MariaDB.\n\n" +
+			"`MD-*` plans MariaDB.\n\n" +
 			"Terraform never replaces a database: `region`, `version` and `high_availability` can't be changed once it exists, " +
 			"nor can a MariaDB database's `plan`, and a plan that would change them stops with an error instead of deleting your data. " +
 			"A database whose creation failed stays in the state in status `error`, with a warning; delete it with `terraform destroy`. " +
@@ -105,7 +105,7 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				},
 			},
 			"plan": schema.StringAttribute{
-				MarkdownDescription: "Plan name, such as `AKPG-10` (PostgreSQL) or `AKMD-10` (MariaDB); see the `zektor_plans` data source. " +
+				MarkdownDescription: "Plan name, such as `AKPG-10` (PostgreSQL) or `MD-10` (MariaDB); see the `zektor_plans` data source. " +
 					"Changing it moves a PostgreSQL database to the new plan (a short restart). A MariaDB database's plan can't be changed yet, " +
 					"and no database can move to another engine's plan.",
 				Required: true,

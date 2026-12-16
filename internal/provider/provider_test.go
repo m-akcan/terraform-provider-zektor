@@ -410,7 +410,7 @@ func TestValidation(t *testing.T) {
 }`, `can't run PostgreSQL 15`},
 		"mariadb version not offered": {`resource "zektor_database" "x" {
   name = "xyz"
-  plan = "AKMD-10"
+  plan = "MD-10"
   region = "fsn1"
   version = "11.4"
 }`, `can't run MariaDB 11.4`},

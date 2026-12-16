@@ -3,13 +3,13 @@
 page_title: "zektor_database Resource - zektor"
 subcategory: ""
 description: |-
-  A managed PostgreSQL or MariaDB database. The plan decides the engine: AKPG-* plans run PostgreSQL, AKMD-* plans MariaDB.
+  A managed PostgreSQL or MariaDB database. The plan decides the engine: AKPG-* plans run PostgreSQL, MD-* plans MariaDB.
   Terraform never replaces a database: region, version and high_availability can't be changed once it exists, nor can a MariaDB database's plan, and a plan that would change them stops with an error instead of deleting your data. A database whose creation failed stays in the state in status error, with a warning; delete it with terraform destroy. If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state and the next apply finishes setting it up. Destroying waits up to 2 minutes for the database to be torn down; a longer teardown finishes in the background. Credentials come from zektor_role.
 ---
 
 # zektor_database (Resource)
 
-A managed PostgreSQL or MariaDB database. The plan decides the engine: `AKPG-*` plans run PostgreSQL, `AKMD-*` plans MariaDB.
+A managed PostgreSQL or MariaDB database. The plan decides the engine: `AKPG-*` plans run PostgreSQL, `MD-*` plans MariaDB.
 
 Terraform never replaces a database: `region`, `version` and `high_availability` can't be changed once it exists, nor can a MariaDB database's `plan`, and a plan that would change them stops with an error instead of deleting your data. A database whose creation failed stays in the state in status `error`, with a warning; delete it with `terraform destroy`. If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state and the next apply finishes setting it up. Destroying waits up to 2 minutes for the database to be torn down; a longer teardown finishes in the background. Credentials come from `zektor_role`.
 
@@ -40,7 +40,7 @@ resource "zektor_database" "payments" {
 # database "app"; credentials come from zektor_role. Its plan can't be changed yet.
 resource "zektor_database" "shop" {
   name   = "shop"
-  plan   = "AKMD-10"
+  plan   = "MD-10"
   region = "fsn1"
 }
 ```
@@ -51,7 +51,7 @@ resource "zektor_database" "shop" {
 ### Required
 
 - `name` (String) Name shown in the dashboard: letters, digits and hyphens, starting with a letter or digit, 3 to 64 characters. Changing it renames the database.
-- `plan` (String) Plan name, such as `AKPG-10` (PostgreSQL) or `AKMD-10` (MariaDB); see the `zektor_plans` data source. Changing it moves a PostgreSQL database to the new plan (a short restart). A MariaDB database's plan can't be changed yet, and no database can move to another engine's plan.
+- `plan` (String) Plan name, such as `AKPG-10` (PostgreSQL) or `MD-10` (MariaDB); see the `zektor_plans` data source. Changing it moves a PostgreSQL database to the new plan (a short restart). A MariaDB database's plan can't be changed yet, and no database can move to another engine's plan.
 - `region` (String) Region code: `fsn1` (Germany) or `hel1` (Finland); see the `zektor_regions` data source. Can't be changed after creation.
 
 ### Optional
