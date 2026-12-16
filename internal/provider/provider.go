@@ -1,4 +1,4 @@
-// Package provider is the Terraform provider for Zektor.io managed PostgreSQL.
+// Package provider is the Terraform provider for Zektor.io managed PostgreSQL and MariaDB.
 package provider
 
 import (
@@ -42,7 +42,7 @@ func (p *zektorProvider) Metadata(_ context.Context, _ provider.MetadataRequest,
 
 func (p *zektorProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages [Zektor.io](https://zektor.io) PostgreSQL databases, their roles and IP rules.\n\n" +
+		MarkdownDescription: "Manages [Zektor.io](https://zektor.io) PostgreSQL and MariaDB databases, their roles and IP rules.\n\n" +
 			"Authenticate with an access token from **Settings → Access tokens** in the dashboard, " +
 			"given as `token` or in the `ZEKTOR_TOKEN` environment variable.",
 		Attributes: map[string]schema.Attribute{

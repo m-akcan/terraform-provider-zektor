@@ -96,14 +96,20 @@ var fakeImages = map[int]string{
 	12: "ghcr.io/cloudnative-pg/postgresql:17.6-standard-trixie",
 	13: "ghcr.io/cloudnative-pg/postgresql:18.1-standard-trixie",
 	14: "ghcr.io/cloudnative-pg/postgresql:17.8-standard-trixie", // a later minor update, not offered for new databases
+	21: "mariadb:12.3.3",
 }
 
 func newFakeAPI(t *testing.T) *fakeAPI {
 	images := []map[string]any{{"id": 11, "version": fakeImages[11]}, {"id": 12, "version": fakeImages[12]}, {"id": 13, "version": fakeImages[13]}}
+	mariaDBImages := []map[string]any{{"id": 21, "version": fakeImages[21]}}
 	f := &fakeAPI{
 		t:      t,
 		nextID: 100,
 		tiers: []map[string]any{
+			// MariaDB plans, as the API lists them to an account MariaDB is open to. Listed first,
+			// as the API may: zektor_plans still puts PostgreSQL first at the same price.
+			{"id": 18, "name": "AKMD-10", "monthlyPriceEur": 12, "product": "mariadb", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": mariaDBImages},
+			{"id": 19, "name": "AKMD-20", "monthlyPriceEur": 20, "product": "mariadb", "productGroup": "database", "memoryMb": 2048, "vCpuAllocation": 1, "storageMb": 5120, "dockerImages": mariaDBImages},
 			{"id": 1, "name": "AKPG-5", "monthlyPriceEur": 5, "product": "postgres", "productGroup": "database", "memoryMb": 512, "vCpuAllocation": 0.25, "storageMb": 5120, "dockerImages": images},
 			{"id": 2, "name": "AKPG-10", "monthlyPriceEur": 12, "product": "postgres", "productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": images},
 			{"id": 3, "name": "AKPG-80", "monthlyPriceEur": 85, "product": "postgres", "productGroup": "database", "memoryMb": 8192, "vCpuAllocation": 2, "storageMb": 10240, "dockerImages": images},
@@ -161,6 +167,9 @@ func (f *fakeAPI) tier(id int) map[string]any {
 	return nil
 }
 
+// mariaDB reports whether an instance runs MariaDB.
+func (f *fakeAPI) mariaDB(i *fakeInstance) bool { return f.tier(i.TierID)["product"] == "mariadb" }
+
 func (f *fakeAPI) cityOf(location int) string {
 	for _, l := range f.locations {
 		if l["id"] == location {
@@ -179,7 +188,7 @@ func (f *fakeAPI) instanceJSON(i *fakeInstance) map[string]any {
 	if i.FailureMessage != "" {
 		failure = i.FailureMessage
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id": i.ID, "name": i.Name, "status": i.Status, "port": 20000 + i.ID, "location": location,
 		"createdAt": i.CreatedAt.UTC().Format(time.RFC3339Nano), "failureMessage": failure,
 		"copies": i.Copies, "isBranch": false, "clusterId": i.ID,
@@ -190,6 +199,10 @@ func (f *fakeAPI) instanceJSON(i *fakeInstance) map[string]any {
 		"dbStorageLimitMb": i.StorageMb, "enableAutoScale": i.AutoScale, "autoScalingLimitGb": i.AutoScaleLimitGb,
 		"storageGrowable": true, "storageMaxGb": 1000, "deletionProtection": i.Protected,
 	}
+	if f.mariaDB(i) {
+		delete(out, "dbName") // MariaDbInstanceDTO has none
+	}
+	return out
 }
 
 func (f *fakeAPI) roleJSON(r *fakeRole) map[string]any {
@@ -293,19 +306,31 @@ func (f *fakeAPI) create(w http.ResponseWriter, body map[string]any) {
 		problem(w, 400, "Unknown plan")
 		return
 	}
-	image := 13 // the newest is the default
-	if v, ok := body["dockerImageId"].(float64); ok {
-		image = int(v)
-	}
 	copies := 1
 	if v, ok := body["copies"].(float64); ok {
 		copies = int(v)
+	}
+	if tier["product"] == "mariadb" && copies != 1 {
+		problem(w, 400, "High availability is available for PostgreSQL plans with 4 to 16 GB of memory.")
+		return
+	}
+	image := 13 // the newest is the default
+	if tier["product"] == "mariadb" {
+		image = 21
+	}
+	if v, ok := body["dockerImageId"].(float64); ok {
+		image = int(v)
 	}
 	inst := &fakeInstance{
 		ID: f.id(), Name: body["name"].(string), Status: "creating", TierID: tier["id"].(int), ImageID: image,
 		Location: int(body["location"].(float64)), Copies: copies, StorageMb: tier["storageMb"].(int), CreatedAt: time.Now(),
 	}
 	f.instances[inst.ID] = inst
+	if tier["product"] == "mariadb" {
+		// Provisioning makes the owner user, whose password nobody is shown.
+		owner := &fakeRole{ID: f.id(), InstanceID: inst.ID, Name: "owner", Username: fmt.Sprintf("Owner%011d.zk%d", inst.ID, inst.ID), IsDefault: true, Attributes: []string{}}
+		f.roles[owner.ID] = owner
+	}
 	inst.CreateAction = f.newAction(inst.ID, true, f.creatingPolls)
 	if f.loseCreateAnswer {
 		panic(http.ErrAbortHandler)
@@ -341,6 +366,8 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		f.deletes++
 		inst.Status, inst.Teardown = "deleting", f.teardownRequests
 		w.WriteHeader(204)
+	case r.Method == "POST" && sub == "scale" && f.mariaDB(inst):
+		problem(w, 400, "Changing a MariaDB plan isn't available yet.")
 	case r.Method == "POST" && sub == "scale":
 		f.scales = append(f.scales, body)
 		inst.TierID = int(body["pricingTierId"].(float64))
@@ -375,6 +402,15 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		}
 		inst.AutoScale, inst.AutoScaleLimitGb = autoScale, limit
 		write(w, 200, f.instanceJSON(inst))
+	case r.Method == "GET" && sub == "connection" && f.mariaDB(inst):
+		owner := ""
+		for _, role := range f.roles {
+			if role.InstanceID == inst.ID && !role.Deleted && role.IsDefault {
+				owner = role.Username
+			}
+		}
+		write(w, 200, map[string]any{"type": "default", "host": "eu-edge.zektor.io", "port": 3306, "user": owner,
+			"password": nil, "connectionString": fmt.Sprintf("mysql://%s@eu-edge.zektor.io:3306/app?ssl-mode=REQUIRED", owner)})
 	case r.Method == "GET" && sub == "connection":
 		write(w, 200, map[string]any{"type": "postgres", "host": "eu-edge.zektor.io", "port": 5432, "pooledPort": 6432, "roles": []any{}})
 	case r.Method == "GET" && sub == "roles":
@@ -397,10 +433,29 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		for _, a := range body["attributes"].([]any) {
 			attributes = append(attributes, a.(string))
 		}
+		if f.mariaDB(inst) && len(attributes) > 0 {
+			problem(w, 400, "Role attributes aren't available for MariaDB.")
+			return
+		}
+		if f.mariaDB(inst) && body["isDefault"].(bool) {
+			problem(w, 400, "A MariaDB has one owner user, created with the database.")
+			return
+		}
 		role := &fakeRole{ID: f.id(), InstanceID: inst.ID, Name: name, Username: fmt.Sprintf("%s.zk%d", name, inst.ID),
 			IsDefault: body["isDefault"].(bool), Attributes: attributes}
 		f.roles[role.ID] = role
 		password := fmt.Sprintf("pw-%d", role.ID)
+		if f.mariaDB(inst) {
+			// Random letters and digits before .zk{id}; no attributes.
+			role.Username = fmt.Sprintf("User%012d.zk%d", role.ID, inst.ID)
+			write(w, 200, map[string]any{
+				"roleId": role.ID, "name": role.Name, "user": role.Username, "host": "eu-edge.zektor.io", "port": 3306,
+				"password":         password,
+				"connectionString": fmt.Sprintf("mysql://%s:%s@eu-edge.zektor.io:3306/app?ssl-mode=REQUIRED", role.Username, password),
+				"isDefault":        role.IsDefault,
+			})
+			return
+		}
 		write(w, 200, map[string]any{
 			"roleId": role.ID, "name": role.Name, "user": role.Username, "host": "eu-edge.zektor.io", "port": 5432,
 			"password":         password,
@@ -412,6 +467,10 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		role, ok := f.roles[id]
 		if !ok || role.Deleted || role.InstanceID != inst.ID {
 			problem(w, 404, "Role not found")
+			return
+		}
+		if f.mariaDB(inst) && role.IsDefault {
+			problem(w, 409, "Cannot delete the owner user. The database's connection details use it.")
 			return
 		}
 		role.Deleted = true
@@ -428,6 +487,10 @@ func (f *fakeAPI) instance(w http.ResponseWriter, r *http.Request, inst *fakeIns
 		cidr, ok := fakeNormalize(body["cidr"].(string))
 		if !ok {
 			problem(w, 400, fmt.Sprintf("'%s' is not a valid IP address or CIDR range.", body["cidr"]))
+			return
+		}
+		if _, ok := body["roleId"]; ok && f.mariaDB(inst) {
+			problem(w, 400, "Per-role rules are only supported on Postgres instances.")
 			return
 		}
 		rule := &fakeRule{ID: f.id(), InstanceID: inst.ID, Cidr: cidr}

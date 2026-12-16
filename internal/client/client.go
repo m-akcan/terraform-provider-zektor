@@ -326,12 +326,14 @@ type CreateInstanceResponse struct {
 	ActionID   int64 `json:"actionId"`
 }
 
-// Connection is GET /api/instances/{id}/connection. For Postgres it carries no password.
+// Connection is GET /api/instances/{id}/connection. For a database it carries no
+// password. A MariaDB's has a connection string without one, naming the database.
 type Connection struct {
-	Host         string `json:"host"`
-	Port         int64  `json:"port"`
-	PooledPort   *int64 `json:"pooledPort"`
-	ReadOnlyPort *int64 `json:"readOnlyPort"`
+	Host             string  `json:"host"`
+	Port             int64   `json:"port"`
+	ConnectionString *string `json:"connectionString"`
+	PooledPort       *int64  `json:"pooledPort"`
+	ReadOnlyPort     *int64  `json:"readOnlyPort"`
 }
 
 func (c *Client) GetInstance(ctx context.Context, id string) (*Instance, error) {
@@ -466,7 +468,7 @@ func (c *Client) WaitForAction(ctx context.Context, actionID int64, what string)
 
 // ---- Roles ----
 
-// Role is a Postgres login role as the list reports it.
+// Role is a Postgres login role or a MariaDB user, as the list reports it.
 type Role struct {
 	ID          int64    `json:"id"`
 	InstanceID  int64    `json:"instanceId"`

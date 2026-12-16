@@ -43,7 +43,7 @@ resource "zektor_ip_rule" "app_servers" {
 ### Optional
 
 - `description` (String) A note on what the address is, such as `office`.
-- `role_id` (String) Id of a `zektor_role`: the rule then applies to that role only. Leave it out for the whole database.
+- `role_id` (String) Id of a `zektor_role`: the rule then applies to that role only. Leave it out for the whole database. PostgreSQL only: on a MariaDB database the plan stops with an error (for a database created in the same apply, the apply stops before the rule is created).
 
 ### Read-Only
 

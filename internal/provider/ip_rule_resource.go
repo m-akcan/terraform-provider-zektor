@@ -21,6 +21,7 @@ var (
 	_ resource.ResourceWithConfigure      = (*ipRuleResource)(nil)
 	_ resource.ResourceWithImportState    = (*ipRuleResource)(nil)
 	_ resource.ResourceWithValidateConfig = (*ipRuleResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*ipRuleResource)(nil)
 )
 
 func NewIPRuleResource() resource.Resource { return &ipRuleResource{} }
@@ -71,9 +72,11 @@ func (r *ipRuleResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"Replaced when the range changes.", "Replaced when the range changes.")},
 			},
 			"role_id": schema.StringAttribute{
-				MarkdownDescription: "Id of a `zektor_role`: the rule then applies to that role only. Leave it out for the whole database.",
-				Optional:            true,
-				PlanModifiers:       replace,
+				MarkdownDescription: "Id of a `zektor_role`: the rule then applies to that role only. Leave it out for the whole database. " +
+					"PostgreSQL only: on a MariaDB database the plan stops with an error " +
+					"(for a database created in the same apply, the apply stops before the rule is created).",
+				Optional:      true,
+				PlanModifiers: replace,
 			},
 			"description": schema.StringAttribute{
 				MarkdownDescription: "A note on what the address is, such as `office`.",
@@ -97,6 +100,27 @@ func (r *ipRuleResource) ValidateConfig(ctx context.Context, req resource.Valida
 	}
 	if _, err := normalizeCIDR(cidr.ValueString()); err != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("cidr"), "Invalid address", err.Error())
+	}
+}
+
+// ModifyPlan stops a per-role rule on a MariaDB database, which has rules only for the
+// whole database, when the database already exists. For one created in the same apply
+// the API refuses it.
+func (r *ipRuleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return // destroy
+	}
+	var plan, state ipRuleModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	}
+	if resp.Diagnostics.HasError() || plan.RoleID.IsNull() || (plan.RoleID.Equal(state.RoleID) && plan.DatabaseID.Equal(state.DatabaseID)) {
+		return
+	}
+	if isMariaDB(ctx, r.client, plan.DatabaseID) {
+		resp.Diagnostics.AddAttributeError(path.Root("role_id"), "No per-user rules on MariaDB",
+			"Database "+plan.DatabaseID.ValueString()+" runs MariaDB, whose IP rules apply to the whole database. Leave role_id out.")
 	}
 }
 

@@ -12,12 +12,52 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/m-akcan/terraform-provider-zektor/internal/client"
 )
 
-// isPostgres reports whether a plan runs PostgreSQL, which is all the provider manages.
-func isPostgres(t client.PricingTier) bool { return strings.EqualFold(t.Product, "postgres") }
+// The database engines the provider manages, as a plan's product names them. Caches
+// (valkey) are not databases here.
+const (
+	enginePostgres = "postgres"
+	engineMariaDB  = "mariadb"
+)
+
+// engineOf is the engine a plan runs, in lower case: postgres, mariadb, or another
+// product (valkey) the provider doesn't manage.
+func engineOf(t client.PricingTier) string { return strings.ToLower(t.Product) }
+
+// instanceEngine is the engine a database runs, from its plan. An answer without a
+// product, as older ones were, is PostgreSQL.
+func instanceEngine(inst *client.Instance) string {
+	if e := engineOf(inst.PricingTier); e != "" {
+		return e
+	}
+	return enginePostgres
+}
+
+// isDatabase reports whether a plan runs a database the provider manages.
+func isDatabase(t client.PricingTier) bool {
+	e := engineOf(t)
+	return e == enginePostgres || e == engineMariaDB
+}
+
+// engineName is the engine as people write it, for messages.
+func engineName(engine string) string {
+	if engine == engineMariaDB {
+		return "MariaDB"
+	}
+	return "PostgreSQL"
+}
+
+// defaultDatabaseName is the database a new instance of the engine has to connect to.
+func defaultDatabaseName(engine string) string {
+	if engine == engineMariaDB {
+		return "app"
+	}
+	return "postgres"
+}
 
 // notConfigured reports, as an error, a provider whose token or address wasn't known yet.
 func notConfigured(c *client.Client, diags *diag.Diagnostics) bool {
@@ -46,17 +86,23 @@ func imageVersion(image string) string {
 	return tag
 }
 
-// majorVersion is 17 for 17.6.
-func majorVersion(version string) string {
-	major, _, _ := strings.Cut(version, ".")
-	return major
+// majorVersion is the release series a version belongs to, which a database keeps
+// for life: 17 for PostgreSQL 17.6, 12.3 for MariaDB 12.3.3 (each MariaDB X.Y is a
+// major release).
+func majorVersion(engine, version string) string {
+	n := 1
+	if engine == engineMariaDB {
+		n = 2
+	}
+	parts := strings.Split(version, ".")
+	return strings.Join(parts[:min(n, len(parts))], ".")
 }
 
 // findPlan is the database plan with this name, ignoring case.
 func findPlan(tiers []client.PricingTier, name string) (*client.PricingTier, error) {
 	var names []string
 	for i := range tiers {
-		if !isPostgres(tiers[i]) {
+		if !isDatabase(tiers[i]) {
 			continue
 		}
 		if strings.EqualFold(tiers[i].Name, name) {
@@ -68,15 +114,16 @@ func findPlan(tiers []client.PricingTier, name string) (*client.PricingTier, err
 }
 
 // findImage is the newest engine image of the plan with this version: a major
-// version ("17") or a full one ("17.6").
+// version ("17", "12.3") or a full one ("17.6", "12.3.3").
 func findImage(tier *client.PricingTier, version string) (*client.DockerImage, error) {
+	engine := engineOf(*tier)
 	var match *client.DockerImage
 	var matchVersion string
 	var offered []string
 	for i := range tier.DockerImages {
 		v := imageVersion(tier.DockerImages[i].Version)
 		offered = append(offered, v)
-		if v != version && majorVersion(v) != version {
+		if v != version && majorVersion(engine, v) != version {
 			continue
 		}
 		if match == nil || versionLess(matchVersion, v) {
@@ -85,7 +132,7 @@ func findImage(tier *client.PricingTier, version string) (*client.DockerImage, e
 	}
 	if match == nil {
 		sort.Strings(offered)
-		return nil, fmt.Errorf("plan %s can't run PostgreSQL %s. It offers: %s", tier.Name, version, strings.Join(offered, ", "))
+		return nil, fmt.Errorf("plan %s can't run %s %s. It offers: %s", tier.Name, engineName(engine), version, strings.Join(offered, ", "))
 	}
 	return match, nil
 }
@@ -212,4 +259,15 @@ func databaseGone(ctx context.Context, c *client.Client, id string) (gone bool, 
 		return false, "", err
 	}
 	return false, inst.Status, nil
+}
+
+// isMariaDB reports, for a plan, whether the database with this id is a MariaDB. It is
+// false when that can't be known yet (an id known only after apply) or read; the API
+// then refuses what MariaDB doesn't have when the change is applied.
+func isMariaDB(ctx context.Context, c *client.Client, id types.String) bool {
+	if c == nil || id.IsNull() || id.IsUnknown() {
+		return false
+	}
+	inst, err := c.GetInstance(ctx, id.ValueString())
+	return err == nil && engineOf(inst.PricingTier) == engineMariaDB
 }

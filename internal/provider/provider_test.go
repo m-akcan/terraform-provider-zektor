@@ -110,6 +110,7 @@ func TestLifecycle(t *testing.T) {
 					resource.TestCheckResourceAttr("zektor_database.main", "port", "5432"),
 					resource.TestCheckResourceAttr("zektor_database.main", "pooled_port", "6432"),
 					resource.TestCheckResourceAttr("zektor_database.main", "database_name", "postgres"),
+					resource.TestCheckResourceAttr("zektor_database.main", "engine", "postgres"),
 					resource.TestCheckResourceAttr("zektor_database.main", "high_availability", "false"),
 					resource.TestMatchResourceAttr("zektor_role.app", "username", regexp.MustCompile(`^app\.zk\d+$`)),
 					resource.TestMatchResourceAttr("zektor_role.app", "password", regexp.MustCompile(`^pw-\d+$`)),
@@ -120,7 +121,8 @@ func TestLifecycle(t *testing.T) {
 					resource.TestCheckResourceAttr("zektor_ip_rule.office", "cidr", "203.0.113.7"),
 					resource.TestCheckResourceAttr("zektor_ip_rule.ci", "cidr", "198.51.100.77/24"),
 					resource.TestCheckResourceAttrPair("zektor_ip_rule.ci", "role_id", "zektor_role.app", "id"),
-					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.#", "3"),
+					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.#", "5"),
+					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.0.engine", "postgres"),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.0.name", "AKPG-5"),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.0.versions.#", "3"),
 					resource.TestCheckResourceAttr("data.zektor_regions.all", "regions.#", "2"),
@@ -406,6 +408,15 @@ func TestValidation(t *testing.T) {
   region = "fsn1"
   version = "15"
 }`, `can't run PostgreSQL 15`},
+		"mariadb version not offered": {`resource "zektor_database" "x" {
+  name = "xyz"
+  plan = "AKMD-10"
+  region = "fsn1"
+  version = "11.4"
+}`, `can't run MariaDB 11.4`},
+		"plans of an unknown engine": {`data "zektor_plans" "x" {
+  engine = "valkey"
+}`, `value must be one of`},
 		"bad cidr": {`resource "zektor_ip_rule" "x" {
   database_id = "1"
   cidr = "203.0.113.300"
