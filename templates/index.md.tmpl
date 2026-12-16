@@ -77,7 +77,8 @@ A MariaDB database connects on port 3306 to the database `app`, over TLS only; a
 all privileges on `app`, and its `connection_string` is a `mysql://…/app?ssl-mode=REQUIRED` URL. Storage, automatic
 growth, deletion protection and database-wide IP rules work as for PostgreSQL. MariaDB has no high availability,
 role `attributes`, per-role IP rules or version upgrades, and its plan can't be changed yet: each of these stops the
-plan with an error.
+plan with an error. Role `attributes` and a per-role IP rule on a MariaDB database created in the same apply stop
+the apply instead, once the database exists and before the role or rule is created.
 
 ## Your data is safe from a bad plan
 

@@ -59,7 +59,7 @@ output "shop_url" {
 
 ### Optional
 
-- `attributes` (Set of String) Predefined PostgreSQL roles to grant, such as `pg_read_all_data` for a read-only role or `pg_read_all_data` and `pg_write_all_data` for an application. PostgreSQL only: on a MariaDB database the plan stops with an error.
+- `attributes` (Set of String) Predefined PostgreSQL roles to grant, such as `pg_read_all_data` for a read-only role or `pg_read_all_data` and `pg_write_all_data` for an application. PostgreSQL only: on a MariaDB database the plan stops with an error (for a database created in the same apply, the apply stops before the role is created).
 - `superuser` (Boolean) Make it a role like the database's default one: a superuser, or an owner with full access to the data on databases that don't allow superusers. `attributes` is then ignored. On MariaDB every user already has those rights.
 
 ### Read-Only

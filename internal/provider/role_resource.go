@@ -100,7 +100,8 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			},
 			"attributes": schema.SetAttribute{
 				MarkdownDescription: "Predefined PostgreSQL roles to grant, such as `pg_read_all_data` for a read-only role or " +
-					"`pg_read_all_data` and `pg_write_all_data` for an application. PostgreSQL only: on a MariaDB database the plan stops with an error.",
+					"`pg_read_all_data` and `pg_write_all_data` for an application. PostgreSQL only: on a MariaDB database the plan stops with an error " +
+					"(for a database created in the same apply, the apply stops before the role is created).",
 				ElementType:   types.StringType,
 				Optional:      true,
 				Computed:      true,

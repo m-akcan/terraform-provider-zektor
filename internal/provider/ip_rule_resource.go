@@ -73,7 +73,8 @@ func (r *ipRuleResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"role_id": schema.StringAttribute{
 				MarkdownDescription: "Id of a `zektor_role`: the rule then applies to that role only. Leave it out for the whole database. " +
-					"PostgreSQL only: on a MariaDB database the plan stops with an error.",
+					"PostgreSQL only: on a MariaDB database the plan stops with an error " +
+					"(for a database created in the same apply, the apply stops before the rule is created).",
 				Optional:      true,
 				PlanModifiers: replace,
 			},
