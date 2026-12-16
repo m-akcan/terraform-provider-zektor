@@ -57,13 +57,13 @@ output "database_url" {
 
 ## MariaDB
 
-A plan decides the engine: `AKPG-*` plans run PostgreSQL, `AKMD-*` plans MariaDB. MariaDB plans are listed only to
+A plan decides the engine: `AKPG-*` plans run PostgreSQL, `MD-*` plans MariaDB. MariaDB plans are listed only to
 accounts MariaDB is open to.
 
 ```terraform
 resource "zektor_database" "shop" {
   name   = "shop"
-  plan   = "AKMD-10"
+  plan   = "MD-10"
   region = "fsn1"
 }
 

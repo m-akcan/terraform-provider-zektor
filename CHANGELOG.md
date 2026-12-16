@@ -1,6 +1,6 @@
 ## 0.3.0 (unreleased)
 
-MariaDB. A plan decides the engine: `AKMD-*` plans run MariaDB 12.3, listed only to accounts MariaDB is open to.
+MariaDB. A plan decides the engine: `MD-*` plans run MariaDB 12.3, listed only to accounts MariaDB is open to.
 
 - `zektor_database`: MariaDB plans. New computed `engine` (`postgres` or `mariadb`), known while planning. A MariaDB
   database connects on port 3306 to the database `app` (`database_name` is read per engine, no longer always

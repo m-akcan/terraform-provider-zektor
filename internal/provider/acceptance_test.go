@@ -31,7 +31,7 @@ func accPreCheck(t *testing.T, gate string) {
 	t.Cleanup(func() { pollInterval = previous })
 }
 
-// TestAccMariaDB creates an AKMD-10 with a user, checks how to connect to it, checks
+// TestAccMariaDB creates an MD-10 with a user, checks how to connect to it, checks
 // that a plan change stops the plan, and destroys it all. It costs a few cents.
 func TestAccMariaDB(t *testing.T) {
 	accPreCheck(t, "ZEKTOR_ACC_MARIADB")
@@ -56,7 +56,7 @@ resource "zektor_role" "app" {
 		ProtoV6ProviderFactories: factories,
 		Steps: []resource.TestStep{
 			{
-				Config: config("AKMD-10"),
+				Config: config("MD-10"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("zektor_database.acc", "engine", "mariadb"),
 					resource.TestCheckResourceAttr("zektor_database.acc", "status", "active"),
@@ -70,7 +70,7 @@ resource "zektor_role" "app" {
 				),
 			},
 			{
-				Config:      config("AKMD-20"),
+				Config:      config("MD-20"),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`Can't change plan`),
 			},

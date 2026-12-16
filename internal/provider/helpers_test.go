@@ -94,7 +94,7 @@ func TestMajorVersion(t *testing.T) {
 
 // MariaDB's major is X.Y: 12.3 finds 12.3.3, 12 alone is no MariaDB release series.
 func TestFindImageMariaDB(t *testing.T) {
-	tier := &client.PricingTier{Name: "AKMD-10", Product: "mariadb", DockerImages: []client.DockerImage{{ID: 8, Version: "mariadb:12.3.3"}}}
+	tier := &client.PricingTier{Name: "MD-10", Product: "mariadb", DockerImages: []client.DockerImage{{ID: 8, Version: "mariadb:12.3.3"}}}
 	for _, version := range []string{"12.3", "12.3.3"} {
 		if image, err := findImage(tier, version); err != nil || image.ID != 8 {
 			t.Errorf("findImage(%q) = %v, %v", version, image, err)
@@ -106,8 +106,8 @@ func TestFindImageMariaDB(t *testing.T) {
 }
 
 func TestFindPlanTakesBothEnginesNotCaches(t *testing.T) {
-	tiers := []client.PricingTier{{Name: "AKPG-10", Product: "postgres"}, {Name: "AKMD-10", Product: "mariadb"}, {Name: "AKVK-1", Product: "valkey"}}
-	for _, name := range []string{"akpg-10", "AKMD-10"} {
+	tiers := []client.PricingTier{{Name: "AKPG-10", Product: "postgres"}, {Name: "MD-10", Product: "mariadb"}, {Name: "AKVK-1", Product: "valkey"}}
+	for _, name := range []string{"akpg-10", "MD-10"} {
 		if _, err := findPlan(tiers, name); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}

@@ -58,8 +58,8 @@ resource "zektor_ip_rule" "office" {
 // have (a plan change, an upgrade, role attributes, per-user IP rules) stops the plan.
 func TestMariaDB(t *testing.T) {
 	f := newFakeAPI(t)
-	base := mariaDBDB{Plan: "AKMD-10"}
-	grown := mariaDBDB{Plan: "akmd-10", StorageGB: 10}
+	base := mariaDBDB{Plan: "MD-10"}
+	grown := mariaDBDB{Plan: "md-10", StorageGB: 10}
 	noScale := func(*terraform.State) error {
 		if len(f.scales) != 0 {
 			return fmt.Errorf("expected no scale, got %v", f.scales)
@@ -99,12 +99,12 @@ func TestMariaDB(t *testing.T) {
 					resource.TestMatchResourceAttr("zektor_role.app", "connection_string",
 						regexp.MustCompile(`^mysql://\w+\.zk\d+:pw-\d+@eu-edge\.zektor\.io:3306/app\?ssl-mode=REQUIRED$`)),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.#", "5"),
-					// AKPG-10 and AKMD-10 cost the same: PostgreSQL first, whatever the API's order.
+					// AKPG-10 and MD-10 cost the same: PostgreSQL first, whatever the API's order.
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.1.name", "AKPG-10"),
-					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.name", "AKMD-10"),
+					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.name", "MD-10"),
 					resource.TestCheckResourceAttr("data.zektor_plans.mariadb", "plans.#", "2"),
-					resource.TestCheckResourceAttr("data.zektor_plans.mariadb", "plans.0.name", "AKMD-10"),
-					resource.TestCheckResourceAttr("data.zektor_plans.mariadb", "plans.1.name", "AKMD-20"),
+					resource.TestCheckResourceAttr("data.zektor_plans.mariadb", "plans.0.name", "MD-10"),
+					resource.TestCheckResourceAttr("data.zektor_plans.mariadb", "plans.1.name", "MD-20"),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.engine", "mariadb"),
 					resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.versions.0", "12.3.3"),
 				),
@@ -119,7 +119,7 @@ func TestMariaDB(t *testing.T) {
 			},
 			// The plan can't change: stopped while planning, before anything is sent.
 			{
-				Config:      mariaDBConfig(f, mariaDBDB{Plan: "AKMD-20", StorageGB: 10}),
+				Config:      mariaDBConfig(f, mariaDBDB{Plan: "MD-20", StorageGB: 10}),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)Can't change plan.*MariaDB database's plan can't be changed yet`),
 			},
@@ -129,20 +129,20 @@ func TestMariaDB(t *testing.T) {
 				ExpectError: regexp.MustCompile(`Can't change plan`),
 			},
 			{
-				Config:      mariaDBConfig(f, mariaDBDB{Plan: "AKMD-10", Version: "13.0", StorageGB: 10}),
+				Config:      mariaDBConfig(f, mariaDBDB{Plan: "MD-10", Version: "13.0", StorageGB: 10}),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)Can't change version.*can't be upgraded yet`),
 			},
 			// A full version of the same major (12.3) is the same database: recorded, not refused.
 			{
-				Config: mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", Version: "12.3.3", StorageGB: 10}),
+				Config: mariaDBConfig(f, mariaDBDB{Plan: "md-10", Version: "12.3.3", StorageGB: 10}),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("zektor_database.main", "version", "12.3.3"),
 					noScale,
 				),
 			},
 			{
-				Config: mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: `
+				Config: mariaDBConfig(f, mariaDBDB{Plan: "md-10", StorageGB: 10, Extra: `
 resource "zektor_role" "reporting" {
   database_id = zektor_database.main.id
   name        = "reporting"
@@ -153,7 +153,7 @@ resource "zektor_role" "reporting" {
 				ExpectError: regexp.MustCompile(`No attributes on MariaDB`),
 			},
 			{
-				Config: mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: `
+				Config: mariaDBConfig(f, mariaDBDB{Plan: "md-10", StorageGB: 10, Extra: `
 resource "zektor_role" "admin" {
   database_id = zektor_database.main.id
   name        = "admin"
@@ -166,7 +166,7 @@ resource "zektor_role" "admin" {
 			// The owner user made with the database can be imported, superuser and all,
 			// and plans clean; it can't be destroyed, so it is let go of instead.
 			{
-				Config:             mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: ownerRole}),
+				Config:             mariaDBConfig(f, mariaDBDB{Plan: "md-10", StorageGB: 10, Extra: ownerRole}),
 				ResourceName:       "zektor_role.owner",
 				ImportState:        true,
 				ImportStateIdFunc:  f.ownerID,
@@ -174,18 +174,18 @@ resource "zektor_role" "admin" {
 				Check:              resource.TestCheckResourceAttr("zektor_role.owner", "superuser", "true"),
 			},
 			{
-				Config:   mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: ownerRole}),
+				Config:   mariaDBConfig(f, mariaDBDB{Plan: "md-10", StorageGB: 10, Extra: ownerRole}),
 				PlanOnly: true,
 			},
 			{
-				Config:      mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10}),
+				Config:      mariaDBConfig(f, mariaDBDB{Plan: "md-10", StorageGB: 10}),
 				ExpectError: regexp.MustCompile(`Cannot delete the owner user`),
 			},
 			{
-				Config: forget(mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: ownerRole}), "zektor_role", "owner"),
+				Config: forget(mariaDBConfig(f, mariaDBDB{Plan: "md-10", StorageGB: 10, Extra: ownerRole}), "zektor_role", "owner"),
 			},
 			{
-				Config: mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", StorageGB: 10, Extra: `
+				Config: mariaDBConfig(f, mariaDBDB{Plan: "md-10", StorageGB: 10, Extra: `
 resource "zektor_ip_rule" "app" {
   database_id = zektor_database.main.id
   role_id     = zektor_role.app.id
@@ -196,7 +196,7 @@ resource "zektor_ip_rule" "app" {
 				ExpectError: regexp.MustCompile(`No per-user rules on MariaDB`),
 			},
 			{
-				Config: mariaDBConfig(f, mariaDBDB{Plan: "akmd-10", Version: "12.3", StorageGB: 10}),
+				Config: mariaDBConfig(f, mariaDBDB{Plan: "md-10", Version: "12.3", StorageGB: 10}),
 				Check:  noScale,
 			},
 			{
@@ -245,7 +245,7 @@ func TestMariaDBHighAvailabilityRefusedWhilePlanning(t *testing.T) {
 			Config: providerBlock(f) + `
 resource "zektor_database" "x" {
   name              = "shop"
-  plan              = "AKMD-20"
+  plan              = "MD-20"
   region            = "fsn1"
   high_availability = true
 }
@@ -273,7 +273,7 @@ func TestMariaDBAttributesInTheSameApply(t *testing.T) {
 			Config: providerBlock(f) + `
 resource "zektor_database" "x" {
   name   = "shop"
-  plan   = "AKMD-10"
+  plan   = "MD-10"
   region = "fsn1"
 }
 
@@ -305,7 +305,7 @@ resource "zektor_database" "x" {
 		Steps: []resource.TestStep{
 			{Config: config("AKPG-10"), Check: resource.TestCheckResourceAttr("zektor_database.x", "engine", "postgres")},
 			{
-				Config:      config("AKMD-20"),
+				Config:      config("MD-20"),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)Can't change plan.*runs MariaDB, and a database keeps its engine`),
 			},
@@ -319,5 +319,24 @@ resource "zektor_database" "x" {
 				},
 			},
 		},
+	})
+}
+
+// Plans of the same price list PostgreSQL first even when a MariaDB plan's name sorts
+// first: picking the cheapest plan that fits must not change engine by name.
+func TestPlansPostgresFirstAtSamePrice(t *testing.T) {
+	f := newFakeAPI(t)
+	f.tiers = append(f.tiers, map[string]any{"id": 20, "name": "AA-10", "monthlyPriceEur": 12, "product": "mariadb",
+		"productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": []map[string]any{}})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config: providerBlock(f) + `data "zektor_plans" "all" {}`,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.1.name", "AKPG-10"),
+				resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.name", "AA-10"),
+				resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.3.name", "MD-10"),
+			),
+		}},
 	})
 }

@@ -3,12 +3,12 @@
 page_title: "zektor_plans Data Source - zektor"
 subcategory: ""
 description: |-
-  The plans a database can be created on or moved to: PostgreSQL (AKPG-*) and MariaDB (AKMD-*) plans, or one engine's with engine. Cheapest first; plans of the same price PostgreSQL first, then by name. MariaDB plans are listed only to accounts MariaDB is open to.
+  The plans a database can be created on or moved to: PostgreSQL (AKPG-*) and MariaDB (MD-*) plans, or one engine's with engine. Cheapest first; plans of the same price PostgreSQL first, then by name. MariaDB plans are listed only to accounts MariaDB is open to.
 ---
 
 # zektor_plans (Data Source)
 
-The plans a database can be created on or moved to: PostgreSQL (`AKPG-*`) and MariaDB (`AKMD-*`) plans, or one engine's with `engine`. Cheapest first; plans of the same price PostgreSQL first, then by name. MariaDB plans are listed only to accounts MariaDB is open to.
+The plans a database can be created on or moved to: PostgreSQL (`AKPG-*`) and MariaDB (`MD-*`) plans, or one engine's with `engine`. Cheapest first; plans of the same price PostgreSQL first, then by name. MariaDB plans are listed only to accounts MariaDB is open to.
 
 ## Example Usage
 
