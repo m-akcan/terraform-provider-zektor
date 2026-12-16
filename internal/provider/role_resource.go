@@ -28,6 +28,7 @@ var (
 	_ resource.Resource                = (*roleResource)(nil)
 	_ resource.ResourceWithConfigure   = (*roleResource)(nil)
 	_ resource.ResourceWithImportState = (*roleResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*roleResource)(nil)
 )
 
 // The predefined roles a login role may be granted, as the API accepts them.
@@ -63,10 +64,11 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 	keep := []planmodifier.String{stringplanmodifier.UseStateForUnknown()}
 
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "A PostgreSQL login role on a database, with its password.\n\n" +
+		MarkdownDescription: "A login role on a PostgreSQL database, or a user on a MariaDB one, with its password.\n\n" +
 			"The password exists only in the answer to creating the role: Zektor keeps no copy. Terraform stores it in its " +
 			"state as a sensitive value, so keep your state somewhere private. A role can't be changed: changing any " +
-			"argument deletes it and creates a new one with a new password.",
+			"argument deletes it and creates a new one with a new password.\n\n" +
+			"A MariaDB user has all privileges on the `app` database and none outside it; it takes no `attributes`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The role's id. Import a role as `<database id>/<role id>`.",
@@ -90,7 +92,7 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			},
 			"superuser": schema.BoolAttribute{
 				MarkdownDescription: "Make it a role like the database's default one: a superuser, or an owner with full access to the data " +
-					"on databases that don't allow superusers. `attributes` is then ignored.",
+					"on databases that don't allow superusers. `attributes` is then ignored. On MariaDB every user already has those rights.",
 				Optional:      true,
 				Computed:      true,
 				Default:       booldefault.StaticBool(false),
@@ -98,7 +100,7 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			},
 			"attributes": schema.SetAttribute{
 				MarkdownDescription: "Predefined PostgreSQL roles to grant, such as `pg_read_all_data` for a read-only role or " +
-					"`pg_read_all_data` and `pg_write_all_data` for an application.",
+					"`pg_read_all_data` and `pg_write_all_data` for an application. PostgreSQL only: on a MariaDB database the plan stops with an error.",
 				ElementType:   types.StringType,
 				Optional:      true,
 				Computed:      true,
@@ -118,10 +120,11 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				PlanModifiers:       keep,
 			},
 			"connection_string": schema.StringAttribute{
-				MarkdownDescription: "A `postgresql://` URL with the password in it. Empty for an imported role.",
-				Computed:            true,
-				Sensitive:           true,
-				PlanModifiers:       keep,
+				MarkdownDescription: "A URL with the password in it: `postgresql://` for PostgreSQL, " +
+					"`mysql://…/app?ssl-mode=REQUIRED` for MariaDB. Empty for an imported role.",
+				Computed:      true,
+				Sensitive:     true,
+				PlanModifiers: keep,
 			},
 			"host": schema.StringAttribute{
 				MarkdownDescription: "Host to connect to.",
@@ -129,7 +132,7 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				PlanModifiers:       keep,
 			},
 			"port": schema.Int64Attribute{
-				MarkdownDescription: "Port to connect to.",
+				MarkdownDescription: "Port to connect to: `5432` for PostgreSQL, `3306` for MariaDB.",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
@@ -143,6 +146,29 @@ func (r *roleResource) Configure(_ context.Context, req resource.ConfigureReques
 
 func (r *roleResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importChild(ctx, req, resp, "role")
+}
+
+// ModifyPlan stops attributes for a MariaDB database, which has none, when the
+// database already exists. For one created in the same apply the API refuses them.
+func (r *roleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return // destroy
+	}
+	var plan, state roleModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	}
+	if resp.Diagnostics.HasError() || plan.Attributes.IsUnknown() || len(plan.Attributes.Elements()) == 0 {
+		return
+	}
+	if plan.Attributes.Equal(state.Attributes) && plan.DatabaseID.Equal(state.DatabaseID) {
+		return // nothing new to check
+	}
+	if isMariaDB(ctx, r.client, plan.DatabaseID) {
+		resp.Diagnostics.AddAttributeError(path.Root("attributes"), "No attributes on MariaDB",
+			"Database "+plan.DatabaseID.ValueString()+" runs MariaDB, whose users have all privileges on the app database and take no attributes. Leave attributes out.")
+	}
 }
 
 func (r *roleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

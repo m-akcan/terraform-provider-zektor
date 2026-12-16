@@ -3,21 +3,22 @@
 page_title: "zektor_plans Data Source - zektor"
 subcategory: ""
 description: |-
-  The plans a database can be created on or moved to, cheapest first.
+  The plans a database can be created on or moved to, cheapest first: PostgreSQL (AKPG-*) and MariaDB (AKMD-*) plans together. Pick one engine's plans by their engine. MariaDB plans are listed only to accounts MariaDB is open to.
 ---
 
 # zektor_plans (Data Source)
 
-The plans a database can be created on or moved to, cheapest first.
+The plans a database can be created on or moved to, cheapest first: PostgreSQL (`AKPG-*`) and MariaDB (`AKMD-*`) plans together. Pick one engine's plans by their `engine`. MariaDB plans are listed only to accounts MariaDB is open to.
 
 ## Example Usage
 
 ```terraform
 data "zektor_plans" "all" {}
 
-# The cheapest plan with at least 2 GB of memory.
+# The cheapest PostgreSQL plan with at least 2 GB of memory. The list has every
+# engine's plans, so pick the engine too.
 locals {
-  plan = [for p in data.zektor_plans.all.plans : p.name if p.memory_mb >= 2048][0]
+  plan = [for p in data.zektor_plans.all.plans : p.name if p.engine == "postgres" && p.memory_mb >= 2048][0]
 }
 ```
 
@@ -33,9 +34,10 @@ locals {
 
 Read-Only:
 
+- `engine` (String) Database engine the plan runs: `postgres` or `mariadb`.
 - `memory_mb` (Number) Memory in MB.
 - `monthly_price_eur` (Number) Net price per month, per copy.
 - `name` (String) Plan name, for `zektor_database.plan`.
 - `storage_gb` (Number) Storage included, in GB.
 - `vcpu` (Number) Virtual CPUs.
-- `versions` (List of String) PostgreSQL versions the plan can run, such as `18.1`.
+- `versions` (List of String) Engine versions the plan can run, such as `18.1` (PostgreSQL) or `12.3.3` (MariaDB).

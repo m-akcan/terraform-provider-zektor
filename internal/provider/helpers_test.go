@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/m-akcan/terraform-provider-zektor/internal/client"
@@ -71,6 +72,61 @@ func TestSplitImportID(t *testing.T) {
 	for _, bad := range []string{"42", "42/", "/7", "a/7", "42/b"} {
 		if _, _, err := splitImportID(bad, "role"); err == nil {
 			t.Errorf("splitImportID(%q) should fail", bad)
+		}
+	}
+}
+
+func TestMajorVersion(t *testing.T) {
+	for _, c := range []struct{ engine, in, want string }{
+		{enginePostgres, "17.6", "17"},
+		{enginePostgres, "17", "17"},
+		{"", "18.1", "18"}, // a state from before engines: PostgreSQL
+		{engineMariaDB, "12.3.3", "12.3"},
+		{engineMariaDB, "12.3", "12.3"},
+		{engineMariaDB, "12", "12"},
+		{engineMariaDB, "", ""},
+	} {
+		if got := majorVersion(c.engine, c.in); got != c.want {
+			t.Errorf("majorVersion(%q, %q) = %q, want %q", c.engine, c.in, got, c.want)
+		}
+	}
+}
+
+// MariaDB's major is X.Y: 12.3 finds 12.3.3, 12 alone is no MariaDB release series.
+func TestFindImageMariaDB(t *testing.T) {
+	tier := &client.PricingTier{Name: "AKMD-10", Product: "mariadb", DockerImages: []client.DockerImage{{ID: 8, Version: "mariadb:12.3.3"}}}
+	for _, version := range []string{"12.3", "12.3.3"} {
+		if image, err := findImage(tier, version); err != nil || image.ID != 8 {
+			t.Errorf("findImage(%q) = %v, %v", version, image, err)
+		}
+	}
+	if _, err := findImage(tier, "11.4"); err == nil || !strings.Contains(err.Error(), "can't run MariaDB 11.4") {
+		t.Errorf("11.4: got %v", err)
+	}
+}
+
+func TestFindPlanTakesBothEnginesNotCaches(t *testing.T) {
+	tiers := []client.PricingTier{{Name: "AKPG-10", Product: "postgres"}, {Name: "AKMD-10", Product: "mariadb"}, {Name: "AKVK-1", Product: "valkey"}}
+	for _, name := range []string{"akpg-10", "AKMD-10"} {
+		if _, err := findPlan(tiers, name); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := findPlan(tiers, "AKVK-1"); err == nil || strings.Contains(err.Error(), "AKVK-1,") {
+		t.Errorf("a cache plan is no database plan: %v", err)
+	}
+}
+
+func TestDatabaseIn(t *testing.T) {
+	s := func(v string) *string { return &v }
+	for in, want := range map[*string]string{
+		nil: "",
+		s("mysql://u.zk1@eu-edge.zektor.io:3306/app?ssl-mode=REQUIRED"): "app",
+		s("postgresql://u.zk1@eu-edge.zektor.io:5432/postgres"):         "postgres",
+		s("eu-edge.zektor.io:6379"):                                     "",
+	} {
+		if got := databaseIn(in); got != want {
+			t.Errorf("databaseIn(%v) = %q, want %q", in, got, want)
 		}
 	}
 }

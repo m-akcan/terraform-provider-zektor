@@ -24,6 +24,7 @@ type plansDataSource struct{ client *client.Client }
 
 type planModel struct {
 	Name            types.String  `tfsdk:"name"`
+	Engine          types.String  `tfsdk:"engine"`
 	MonthlyPriceEur types.Float64 `tfsdk:"monthly_price_eur"`
 	MemoryMB        types.Int64   `tfsdk:"memory_mb"`
 	VCPU            types.Float64 `tfsdk:"vcpu"`
@@ -41,20 +42,23 @@ func (d *plansDataSource) Metadata(_ context.Context, req datasource.MetadataReq
 
 func (d *plansDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The plans a database can be created on or moved to, cheapest first.",
+		MarkdownDescription: "The plans a database can be created on or moved to, cheapest first: PostgreSQL (`AKPG-*`) and " +
+			"MariaDB (`AKMD-*`) plans together. Pick one engine's plans by their `engine`. " +
+			"MariaDB plans are listed only to accounts MariaDB is open to.",
 		Attributes: map[string]schema.Attribute{
 			"plans": schema.ListNestedAttribute{
 				Computed: true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"name":              schema.StringAttribute{Computed: true, MarkdownDescription: "Plan name, for `zektor_database.plan`."},
+						"engine":            schema.StringAttribute{Computed: true, MarkdownDescription: "Database engine the plan runs: `postgres` or `mariadb`."},
 						"monthly_price_eur": schema.Float64Attribute{Computed: true, MarkdownDescription: "Net price per month, per copy."},
 						"memory_mb":         schema.Int64Attribute{Computed: true, MarkdownDescription: "Memory in MB."},
 						"vcpu":              schema.Float64Attribute{Computed: true, MarkdownDescription: "Virtual CPUs."},
 						"storage_gb":        schema.Int64Attribute{Computed: true, MarkdownDescription: "Storage included, in GB."},
 						"versions": schema.ListAttribute{
 							Computed: true, ElementType: types.StringType,
-							MarkdownDescription: "PostgreSQL versions the plan can run, such as `18.1`.",
+							MarkdownDescription: "Engine versions the plan can run, such as `18.1` (PostgreSQL) or `12.3.3` (MariaDB).",
 						},
 					},
 				},
@@ -80,7 +84,7 @@ func (d *plansDataSource) Read(ctx context.Context, _ datasource.ReadRequest, re
 
 	out := plansModel{Plans: []planModel{}}
 	for _, t := range tiers {
-		if !isPostgres(t) {
+		if !isDatabase(t) {
 			continue
 		}
 		versions := []string{}
@@ -93,6 +97,7 @@ func (d *plansDataSource) Read(ctx context.Context, _ datasource.ReadRequest, re
 
 		p := planModel{
 			Name:            types.StringValue(t.Name),
+			Engine:          types.StringValue(engineOf(t)),
 			MonthlyPriceEur: types.Float64Value(t.MonthlyPriceEur),
 			MemoryMB:        types.Int64PointerValue(t.MemoryMb),
 			VCPU:            types.Float64PointerValue(t.VCPUAllocation),

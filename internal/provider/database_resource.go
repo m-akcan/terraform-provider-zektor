@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,6 +60,7 @@ type databaseModel struct {
 	AutoGrowLimitGB    types.Int64  `tfsdk:"auto_grow_limit_gb"`
 	DeletionProtection types.Bool   `tfsdk:"deletion_protection"`
 
+	Engine        types.String `tfsdk:"engine"`
 	EngineVersion types.String `tfsdk:"engine_version"`
 	StorageSizeGB types.Int64  `tfsdk:"storage_size_gb"`
 	Status        types.String `tfsdk:"status"`
@@ -78,9 +80,10 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 	keepInt := []planmodifier.Int64{int64planmodifier.UseStateForUnknown()}
 
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "A managed PostgreSQL database.\n\n" +
+		MarkdownDescription: "A managed PostgreSQL or MariaDB database. The plan decides the engine: `AKPG-*` plans run PostgreSQL, " +
+			"`AKMD-*` plans MariaDB.\n\n" +
 			"Terraform never replaces a database: `region`, `version` and `high_availability` can't be changed once it exists, " +
-			"and a plan that would change them stops with an error instead of deleting your data. " +
+			"nor can a MariaDB database's `plan`, and a plan that would change them stops with an error instead of deleting your data. " +
 			"A database whose creation failed stays in the state in status `error`, with a warning; delete it with `terraform destroy`. " +
 			"If Terraform stops waiting for a new database (Ctrl-C, or after 45 minutes), the database stays in the state " +
 			"and the next apply finishes setting it up. " +
@@ -102,8 +105,9 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				},
 			},
 			"plan": schema.StringAttribute{
-				MarkdownDescription: "Plan name, such as `AKPG-10`; see the `zektor_plans` data source. Changing it moves the database to the new plan " +
-					"(a short restart).",
+				MarkdownDescription: "Plan name, such as `AKPG-10` (PostgreSQL) or `AKMD-10` (MariaDB); see the `zektor_plans` data source. " +
+					"Changing it moves a PostgreSQL database to the new plan (a short restart). A MariaDB database's plan can't be changed yet, " +
+					"and no database can move to another engine's plan.",
 				Required: true,
 			},
 			"region": schema.StringAttribute{
@@ -113,18 +117,19 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 					"must be a region code in lower case, such as fsn1")},
 			},
 			"version": schema.StringAttribute{
-				MarkdownDescription: "PostgreSQL major version, such as `18` (or a full one, such as `18.1`, to create it on that release). " +
-					"Defaults to the plan's default. The major version can't be changed by Terraform: upgrade in the dashboard under " +
-					"Settings → Version, then set the new version here.",
+				MarkdownDescription: "Major version, such as `18` for PostgreSQL or `12.3` for MariaDB (or a full one, such as `18.1`, " +
+					"to create it on that release). Defaults to the plan's default. The major version can't be changed by Terraform: " +
+					"upgrade a PostgreSQL database in the dashboard under Settings → Version, then set the new version here.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: keep,
 			},
 			"high_availability": schema.BoolAttribute{
-				MarkdownDescription: "Run three copies on separate servers with automatic failover. Every copy is billed. Can't be changed after creation.",
-				Optional:            true,
-				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				MarkdownDescription: "Run three copies on separate servers with automatic failover. Every copy is billed. Can't be changed after creation. " +
+					"PostgreSQL only.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
 			},
 			"storage_gb": schema.Int64Attribute{
 				MarkdownDescription: "Least storage the database should have, in GB: raising it above `storage_size_gb` grows the storage " +
@@ -153,8 +158,13 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				Computed:      true,
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
+			"engine": schema.StringAttribute{
+				MarkdownDescription: "Database engine, from the plan: `postgres` or `mariadb`.",
+				Computed:            true,
+				PlanModifiers:       keep,
+			},
 			"engine_version": schema.StringAttribute{
-				MarkdownDescription: "Full PostgreSQL version running, such as `18.1`.",
+				MarkdownDescription: "Full engine version running, such as `18.1` or `12.3.3`.",
 				Computed:            true,
 				PlanModifiers:       keep,
 			},
@@ -172,22 +182,22 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				PlanModifiers:       keep,
 			},
 			"port": schema.Int64Attribute{
-				MarkdownDescription: "Port for direct connections.",
+				MarkdownDescription: "Port for direct connections: `5432` for PostgreSQL, `3306` for MariaDB.",
 				Computed:            true,
 				PlanModifiers:       keepInt,
 			},
 			"pooled_port": schema.Int64Attribute{
-				MarkdownDescription: "Port for pooled connections (PgBouncer, transaction mode), when the database has one.",
+				MarkdownDescription: "Port for pooled connections (PgBouncer, transaction mode), when the database has one. PostgreSQL only.",
 				Computed:            true,
 				PlanModifiers:       keepInt,
 			},
 			"read_only_port": schema.Int64Attribute{
-				MarkdownDescription: "Port for read-only connections to the standbys. High availability only.",
+				MarkdownDescription: "Port for read-only connections to the standbys. PostgreSQL with high availability only.",
 				Computed:            true,
 				PlanModifiers:       keepInt,
 			},
 			"database_name": schema.StringAttribute{
-				MarkdownDescription: "Name of the PostgreSQL database to connect to.",
+				MarkdownDescription: "Name of the database to connect to: `postgres` on PostgreSQL, `app` on MariaDB.",
 				Computed:            true,
 				PlanModifiers:       keep,
 			},
@@ -229,8 +239,12 @@ func (r *databaseResource) ImportState(ctx context.Context, req resource.ImportS
 // ModifyPlan stops changes that would need a new database and works out which
 // computed values a change makes unknown.
 func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
-		return // create or destroy
+	if req.Plan.Raw.IsNull() {
+		return // destroy
+	}
+	if req.State.Raw.IsNull() {
+		r.modifyCreatePlan(ctx, req, resp)
+		return
 	}
 	var state, plan, config databaseModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -244,6 +258,11 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 			"Terraform leaves it as it is. Check it in the dashboard; if it isn't wanted, delete it with terraform destroy.")
 	}
 
+	// A state from before the provider knew MariaDB has no engine: it is PostgreSQL.
+	engine := state.Engine.ValueString()
+	if engine == "" {
+		engine = enginePostgres
+	}
 	fixed := func(attr string, planned, current string, hint string) {
 		if planned == current || current == "" {
 			return
@@ -258,12 +277,23 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	}
 	if !config.Version.IsNull() && !config.Version.IsUnknown() {
 		// Only the major version counts: 17.6 and 17 are the same database.
-		fixed("version", majorVersion(config.Version.ValueString()), majorVersion(state.Version.ValueString()),
-			"Upgrade in the dashboard under Settings → Version (a backup is taken before and after), then set the version here to match.")
+		hint := "Upgrade in the dashboard under Settings → Version (a backup is taken before and after), then set the version here to match."
+		if engine == engineMariaDB {
+			hint = fmt.Sprintf("MariaDB databases can't be upgraded yet. Set version = %q.", state.Version.ValueString())
+		}
+		fixed("version", majorVersion(engine, config.Version.ValueString()), majorVersion(engine, state.Version.ValueString()), hint)
 	}
 	if !plan.HighAvailability.IsUnknown() && !state.HighAvailability.IsNull() {
 		fixed("high_availability", strconv.FormatBool(plan.HighAvailability.ValueBool()), strconv.FormatBool(state.HighAvailability.ValueBool()),
 			"Create a new database with the setting you want and move your data.")
+	}
+	if !plan.Plan.IsUnknown() && !strings.EqualFold(plan.Plan.ValueString(), state.Plan.ValueString()) {
+		if engine == engineMariaDB {
+			fixed("plan", plan.Plan.ValueString(), state.Plan.ValueString(), fmt.Sprintf("A MariaDB database's plan can't be changed yet. "+
+				"Set plan = %q, or create a new database on the plan you want and move your data.", state.Plan.ValueString()))
+		} else if target := r.planEngine(ctx, plan.Plan.ValueString()); target != "" && target != engine {
+			fixed("plan", plan.Plan.ValueString(), state.Plan.ValueString(), otherEngine(plan.Plan.ValueString(), target))
+		}
 	}
 
 	// The size stays unless the database is changed: automatic growth or the
@@ -275,6 +305,51 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	} else {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_size_gb"), state.StorageSizeGB)...)
 	}
+}
+
+// modifyCreatePlan reads the engine from the plan before the database is created, and
+// stops what that engine doesn't have. When the plans can't be read, the engine is
+// known after apply, and Create says what went wrong.
+func (r *databaseResource) modifyCreatePlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	var plan databaseModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || plan.Plan.IsUnknown() {
+		return
+	}
+	engine := r.planEngine(ctx, plan.Plan.ValueString())
+	if engine == "" {
+		return
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("engine"), engine)...)
+	if engine == engineMariaDB && plan.HighAvailability.ValueBool() {
+		resp.Diagnostics.AddAttributeError(path.Root("high_availability"), "No high availability for MariaDB", noHighAvailability(plan.Plan.ValueString()))
+	}
+}
+
+// planEngine is the engine of the plan with this name, or "" when the plans can't be
+// read or have no such plan.
+func (r *databaseResource) planEngine(ctx context.Context, name string) string {
+	if r.client == nil {
+		return ""
+	}
+	tiers, err := r.client.ListPlans(ctx)
+	if err != nil {
+		return ""
+	}
+	tier, err := findPlan(tiers, name)
+	if err != nil {
+		return ""
+	}
+	return engineOf(*tier)
+}
+
+func noHighAvailability(plan string) string {
+	return fmt.Sprintf("Plan %s runs MariaDB, which runs as one copy. Leave high_availability out, or pick a PostgreSQL plan.", plan)
+}
+
+// otherEngine is why a database can't move to a plan of another engine.
+func otherEngine(plan, engine string) string {
+	return fmt.Sprintf("Plan %s runs %s, and a database keeps its engine. Create a new database on it and move your data.", plan, engineName(engine))
 }
 
 func (r *databaseResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -297,6 +372,10 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	tier, err := findPlan(tiers, plan.Plan.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("plan"), "Unknown plan", err.Error())
+		return
+	}
+	if engineOf(*tier) == engineMariaDB && plan.HighAvailability.ValueBool() {
+		resp.Diagnostics.AddAttributeError(path.Root("high_availability"), "No high availability for MariaDB", noHighAvailability(tier.Name))
 		return
 	}
 	locations, err := r.client.ListLocations(ctx)
@@ -504,6 +583,10 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 			resp.Diagnostics.AddError("Couldn't read the database", err.Error())
 			return
 		}
+		if engineOf(*target) != engineOf(current.PricingTier) {
+			resp.Diagnostics.AddAttributeError(path.Root("plan"), "Can't change plan", otherEngine(target.Name, engineOf(*target)))
+			return
+		}
 		if current.PricingTier.ID != target.ID {
 			// Up or down by price, as the dashboard decides it.
 			actionID, err := r.client.ScaleInstance(ctx, id, target.ID, target.MonthlyPriceEur > current.PricingTier.MonthlyPriceEur)
@@ -554,11 +637,15 @@ func unchangeable(plan, state databaseModel) []string {
 	if state.Region.ValueString() != "" && plan.Region.ValueString() != state.Region.ValueString() {
 		attrs = append(attrs, "region")
 	}
-	if v := majorVersion(state.Version.ValueString()); v != "" && majorVersion(plan.Version.ValueString()) != v {
+	engine := state.Engine.ValueString()
+	if v := majorVersion(engine, state.Version.ValueString()); v != "" && majorVersion(engine, plan.Version.ValueString()) != v {
 		attrs = append(attrs, "version")
 	}
 	if !state.HighAvailability.IsNull() && !plan.HighAvailability.Equal(state.HighAvailability) {
 		attrs = append(attrs, "high_availability")
+	}
+	if engine == engineMariaDB && !strings.EqualFold(plan.Plan.ValueString(), state.Plan.ValueString()) {
+		attrs = append(attrs, "plan") // refused by the API
 	}
 	return attrs
 }
@@ -693,10 +780,15 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		diags.AddError("Couldn't read database "+id, err.Error())
 		return true, diags
 	}
-	if inst.PricingTier.Product != "" && !isPostgres(inst.PricingTier) {
-		diags.AddError("Not a database", fmt.Sprintf("Instance %s runs %s, not PostgreSQL.", id, inst.PricingTier.Product))
+	if inst.PricingTier.Product != "" && !isDatabase(inst.PricingTier) {
+		diags.AddError("Not a database", fmt.Sprintf("Instance %s runs %s, not PostgreSQL or MariaDB.", id, inst.PricingTier.Product))
 		return true, diags
 	}
+	engine := engineOf(inst.PricingTier)
+	if engine == "" {
+		engine = enginePostgres // an answer without a product, as older ones were
+	}
+	m.Engine = types.StringValue(engine)
 
 	m.Name = types.StringValue(inst.Name)
 	// The plan stays as written while it names the same plan (akpg-10 for AKPG-10).
@@ -718,19 +810,19 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 	m.AutoGrow = types.BoolValue(inst.EnableAutoScale)
 	m.AutoGrowLimitGB = types.Int64Value(inst.AutoScalingLimitGb)
 	m.DeletionProtection = types.BoolValue(inst.DeletionProtection)
-	m.DatabaseName = types.StringValue("postgres")
+	m.DatabaseName = types.StringValue(defaultDatabaseName(engine))
 	if inst.DBName != nil && *inst.DBName != "" {
 		m.DatabaseName = types.StringValue(*inst.DBName)
 	}
 
-	engine := ""
+	running := ""
 	if inst.DockerImage != nil {
-		engine = imageVersion(inst.DockerImage.Version)
+		running = imageVersion(inst.DockerImage.Version)
 	}
-	m.EngineVersion = types.StringValue(engine)
+	m.EngineVersion = types.StringValue(running)
 	// The version stays as written (17, or 17.6 after a minor update) while the major is the same.
-	if m.Version.IsNull() || m.Version.IsUnknown() || majorVersion(m.Version.ValueString()) != majorVersion(engine) {
-		m.Version = types.StringValue(majorVersion(engine))
+	if m.Version.IsNull() || m.Version.IsUnknown() || majorVersion(engine, m.Version.ValueString()) != majorVersion(engine, running) {
+		m.Version = types.StringValue(majorVersion(engine, running))
 	}
 
 	conn, err := r.client.GetConnection(ctx, id)
@@ -740,6 +832,9 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		m.Port = types.Int64Value(conn.Port)
 		m.PooledPort = types.Int64PointerValue(conn.PooledPort)
 		m.ReadOnlyPort = types.Int64PointerValue(conn.ReadOnlyPort)
+		if name := databaseIn(conn.ConnectionString); name != "" {
+			m.DatabaseName = types.StringValue(name)
+		}
 	case client.IsNotFound(err):
 		// Answered only while the database is active: the address stays as it was.
 		if m.Host.IsUnknown() {
@@ -754,6 +849,19 @@ func (r *databaseResource) read(ctx context.Context, m *databaseModel, locations
 		diags.AddError("Couldn't read how to connect to database "+id, err.Error())
 	}
 	return true, diags
+}
+
+// databaseIn is the database a connection string names (app in
+// mysql://user@host:3306/app?ssl-mode=REQUIRED), or "" when there is none.
+func databaseIn(connectionString *string) string {
+	if connectionString == nil {
+		return ""
+	}
+	u, err := url.Parse(*connectionString)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(u.Path, "/")
 }
 
 // sizeGB is the storage a database has now: its volume, or what the plan includes.
@@ -785,6 +893,7 @@ func fillUnknowns(m, known databaseModel) databaseModel {
 		}
 	}
 	str(&m.Version, known.Version)
+	str(&m.Engine, known.Engine)
 	str(&m.EngineVersion, known.EngineVersion)
 	str(&m.Status, known.Status)
 	str(&m.Host, known.Host)

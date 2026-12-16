@@ -1,13 +1,13 @@
 ---
 page_title: "Zektor Provider"
 description: |-
-  Manage Zektor.io PostgreSQL databases, their roles and IP rules.
+  Manage Zektor.io PostgreSQL and MariaDB databases, their roles and IP rules.
 ---
 
 # Zektor Provider
 
-Manages [Zektor.io](https://zektor.io) managed PostgreSQL in the EU: databases, the roles you connect as, and the
-addresses allowed to connect.
+Manages [Zektor.io](https://zektor.io) managed PostgreSQL and MariaDB in the EU: databases, the roles you connect as,
+and the addresses allowed to connect.
 
 ## Authentication
 
@@ -68,10 +68,34 @@ output "database_url" {
 }
 ```
 
+## MariaDB
+
+A plan decides the engine: `AKPG-*` plans run PostgreSQL, `AKMD-*` plans MariaDB. MariaDB plans are listed only to
+accounts MariaDB is open to.
+
+```terraform
+resource "zektor_database" "shop" {
+  name   = "shop"
+  plan   = "AKMD-10"
+  region = "fsn1"
+}
+
+resource "zektor_role" "shop" {
+  database_id = zektor_database.shop.id
+  name        = "shop"
+}
+```
+
+A MariaDB database connects on port 3306 to the database `app`, over TLS only; a `zektor_role` on it is a user with
+all privileges on `app`, and its `connection_string` is a `mysql://…/app?ssl-mode=REQUIRED` URL. Storage, automatic
+growth, deletion protection and database-wide IP rules work as for PostgreSQL. MariaDB has no high availability,
+role `attributes`, per-role IP rules or version upgrades, and its plan can't be changed yet: each of these stops the
+plan with an error.
+
 ## Your data is safe from a bad plan
 
-Terraform never replaces a `zektor_database`. Changing `region`, `version` or `high_availability` stops the plan with an
-error instead of deleting the database and creating a new one, and storage can only grow. A database whose creation
+Terraform never replaces a `zektor_database`. Changing `region`, `version` or `high_availability`, or a MariaDB
+database's `plan`, stops the plan with an error instead of deleting the database and creating a new one, and storage can only grow. A database whose creation
 failed stays in the state in status `error`, and every plan warns about it until you delete it. Deleting a database
 still works as usual: remove the resource, or run `terraform destroy`. Destroying waits up to 2 minutes for the
 database to be torn down; if that takes longer, Terraform lets go of it and the teardown finishes in the background.

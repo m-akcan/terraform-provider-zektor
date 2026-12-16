@@ -36,6 +36,26 @@ func TestUnchangeable(t *testing.T) {
 	}
 }
 
+// A MariaDB's plan is refused by the API, so Update refuses it too; the same plan in
+// other letters isn't a change. PostgreSQL's plan changes in place.
+func TestUnchangeableMariaDBPlan(t *testing.T) {
+	state := databaseModel{Engine: types.StringValue("mariadb"), Plan: types.StringValue("AKMD-10"), Region: types.StringValue("fsn1"),
+		Version: types.StringValue("12.3"), HighAvailability: types.BoolValue(false)}
+	plan := state
+	plan.Plan, plan.Version = types.StringValue("akmd-10"), types.StringValue("12.3.3")
+	if got := unchangeable(plan, state); len(got) != 0 {
+		t.Fatalf("same plan and major: got %v", got)
+	}
+	plan.Plan = types.StringValue("AKMD-20")
+	if got := unchangeable(plan, state); !slices.Equal(got, []string{"plan"}) {
+		t.Fatalf("MariaDB plan: got %v", got)
+	}
+	state.Engine = types.StringValue("postgres")
+	if got := unchangeable(plan, state); slices.Contains(got, "plan") {
+		t.Fatalf("PostgreSQL plan: got %v", got)
+	}
+}
+
 // Only a refusal says a create did nothing; a rate limit gives no import hint.
 func TestMayExist(t *testing.T) {
 	for _, err := range []error{&client.Error{Status: 429}, &client.Error{Status: 400}, &client.Error{Status: 409}} {

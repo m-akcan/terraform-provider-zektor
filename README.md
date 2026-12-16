@@ -1,7 +1,8 @@
 # Terraform Provider for Zektor.io
 
-Manage [Zektor.io](https://zektor.io) managed PostgreSQL with Terraform: databases, the roles you connect as, and the
-addresses allowed to connect.
+Manage [Zektor.io](https://zektor.io) managed PostgreSQL and MariaDB with Terraform: databases, the roles you connect
+as, and the addresses allowed to connect. The plan decides the engine: `AKPG-*` plans run PostgreSQL, `AKMD-*` plans
+MariaDB.
 
 ```terraform
 terraform {
@@ -40,6 +41,7 @@ Needs Go and Terraform.
 
 ```shell
 go test ./...            # unit tests and the full lifecycle against a fake API
+TF_ACC=1 ZEKTOR_ACC_MARIADB=1 go test ./internal/provider -run TestAcc   # against the real API: billed
 go generate ./...        # regenerate docs/ after changing a schema or an example
 go install .             # build into $GOPATH/bin
 ```

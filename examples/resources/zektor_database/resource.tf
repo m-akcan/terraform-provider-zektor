@@ -17,3 +17,11 @@ resource "zektor_database" "payments" {
   region            = "fsn1"
   high_availability = true
 }
+
+# A MariaDB database: the plan decides the engine. It connects on port 3306 to the
+# database "app"; credentials come from zektor_role. Its plan can't be changed yet.
+resource "zektor_database" "shop" {
+  name   = "shop"
+  plan   = "AKMD-10"
+  region = "fsn1"
+}
