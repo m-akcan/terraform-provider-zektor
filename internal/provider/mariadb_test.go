@@ -321,3 +321,22 @@ resource "zektor_database" "x" {
 		},
 	})
 }
+
+// Plans of the same price list PostgreSQL first even when a MariaDB plan's name sorts
+// first: picking the cheapest plan that fits must not change engine by name.
+func TestPlansPostgresFirstAtSamePrice(t *testing.T) {
+	f := newFakeAPI(t)
+	f.tiers = append(f.tiers, map[string]any{"id": 20, "name": "AA-10", "monthlyPriceEur": 12, "product": "mariadb",
+		"productGroup": "database", "memoryMb": 1024, "vCpuAllocation": 0.5, "storageMb": 5120, "dockerImages": []map[string]any{}})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config: providerBlock(f) + `data "zektor_plans" "all" {}`,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.1.name", "AKPG-10"),
+				resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.2.name", "AA-10"),
+				resource.TestCheckResourceAttr("data.zektor_plans.all", "plans.3.name", "MD-10"),
+			),
+		}},
+	})
+}
